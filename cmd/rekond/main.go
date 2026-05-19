@@ -11,6 +11,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/fakhriaunur/rekon/internal/api"
+	"github.com/fakhriaunur/rekon/internal/app"
 )
 
 func main() {
@@ -18,6 +21,17 @@ func main() {
 	if port == "" {
 		port = "3100"
 	}
+
+	// ── Services ──────────────────────────────────────────────
+
+	intakeSvc := app.NewIntakeService("IDR")
+
+	intakeHandler, err := api.NewIntakeHandler(intakeSvc)
+	if err != nil {
+		log.Fatalf("cannot create intake handler: %v", err)
+	}
+
+	// ── Router ────────────────────────────────────────────────
 
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
@@ -37,13 +51,16 @@ func main() {
 		http.ServeFile(w, r, filepath.Join(staticDir, "htmx.min.js"))
 	})
 
-	// Home page — landing point for smoke test.
+	// Home page — landing point / dashboard.
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		tmpl := template.Must(template.New("home").Parse(homeTemplate))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_ = tmpl.Execute(w, nil)
 	})
+
+	// Intake flow routes.
+	intakeHandler.RegisterIntakeRoutes(r)
 
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("rekon starting on %s (Go %s)", addr, runtime.Version())
@@ -82,10 +99,38 @@ const homeTemplate = `<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rekon</title>
   <script src="/static/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+    .container { max-width: 800px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; margin-bottom: 1rem; }
+    .card h2 { font-size: 1.1rem; margin-bottom: 0.5rem; }
+    .card p { font-size: 0.85rem; color: #555; }
+    .nav-list { list-style: none; }
+    .nav-list li { margin-bottom: 0.5rem; }
+    .nav-list a { display: block; padding: 0.75rem 1rem; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; color: #0066cc; text-decoration: none; font-size: 0.9rem; }
+    .nav-list a:hover { background: #e9ecef; }
+  </style>
 </head>
 <body>
-  <h1>rekon</h1>
-  <p>Daily-close treasury reconciliation system — v0.1.0</p>
-  <p><a href="/health">health</a></p>
+  <div class="container">
+    <h1>rekon</h1>
+    <p class="subtitle">Daily-close treasury reconciliation system — v0.1.0</p>
+
+    <div class="card">
+      <h2>Dashboard</h2>
+      <p>No reconciliation runs yet. Create your first run to get started.</p>
+    </div>
+
+    <ul class="nav-list">
+      <li><a href="/intake">+ New Reconciliation Run</a></li>
+    </ul>
+
+    <div class="card" style="margin-top:1rem;">
+      <p><a href="/health" style="color:#888;font-size:0.8rem;">Health Check</a></p>
+    </div>
+  </div>
 </body>
 </html>`

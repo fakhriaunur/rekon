@@ -1,0 +1,29 @@
+{{/* Rejected rows detail fragment */}}
+{{$validation := .Validation}}
+{{if $validation}}
+<div class="rejected-rows">
+  {{if gt $validation.RejectedRows 0}}
+  <p><strong>Rejected Rows ({{$validation.RejectedRows}})</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Row</th>
+        <th>Reason</th>
+        <th>Raw Data</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range $validation.Rejections}}
+      <tr>
+        <td>{{.RowNumber}}</td>
+        <td>{{.Reason}}</td>
+        <td><code>{{.RawData}}</code></td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No rejected rows.</p>
+  {{end}}
+</div>
+{{end}}

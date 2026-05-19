@@ -1,0 +1,83 @@
+{{/* File upload/validation slot - reused for bank and ledger */}}
+{{$role := .Role}}
+{{$label := ""}}
+{{if eq $role "bank"}}{{$label = "Bank Statement CSV"}}{{else}}{{$label = "Internal Ledger CSV"}}{{end}}
+{{$validation := .Validation}}
+
+<div class="file-slot">
+  <div class="slot-header">
+    <h3>{{$label}}</h3>
+    <span class="slot-role-badge">{{if eq $role "bank"}}External{{else}}Internal{{end}}</span>
+  </div>
+
+  {{if $validation}}
+    {{if $validation.Error}}
+      {{/* Schema or transport error */}}
+      <div class="validation-error">
+        <p class="error-text">{{$validation.Error}}</p>
+      </div>
+      <div class="slot-actions">
+        <form hx-post="/intake/{{$role}}/replace" hx-encoding="multipart/form-data" hx-target="#{{.SlotID}}" hx-swap="outerHTML">
+          <input type="hidden" name="session_id" value="{{.SessionID}}">
+          <input type="file" name="file" accept=".csv" class="file-input" required>
+          <button type="submit" class="btn btn-sm">Replace File</button>
+        </form>
+      </div>
+    {{else if $validation.Valid}}
+      {{/* Successful validation */}}
+      <div class="validation-summary">
+        <p class="filename-display">
+          <strong>File:</strong> {{$validation.Filename}}
+        </p>
+        <div class="stats">
+          <div class="stat">
+            <span class="stat-value">{{$validation.TotalRows}}</span>
+            <span class="stat-label">Total Rows</span>
+          </div>
+          <div class="stat stat-accepted">
+            <span class="stat-value">{{$validation.AcceptedRows}}</span>
+            <span class="stat-label">Accepted</span>
+          </div>
+          {{if gt $validation.RejectedRows 0}}
+          <div class="stat stat-rejected">
+            <span class="stat-value">{{$validation.RejectedRows}}</span>
+            <span class="stat-label">Rejected</span>
+          </div>
+          {{end}}
+        </div>
+        {{if and $validation.Valid (le $validation.AcceptedRows 0)}}
+          <div class="zero-valid-msg">
+            This file has no valid rows. Run creation requires at least one valid row per file.
+          </div>
+        {{end}}
+        {{if gt $validation.RejectedRows 0}}
+          <p class="rejections-link">
+            <a hx-get="/intake/rejections?session_id={{.SessionID}}&amp;role={{$role}}"
+               hx-target="#rejections-{{$role}}" hx-swap="innerHTML"
+               hx-trigger="click">View {{$validation.RejectedRows}} rejected row(s) &rarr;</a>
+          </p>
+          <div id="rejections-{{$role}}"></div>
+        {{end}}
+      </div>
+      <div class="slot-actions">
+        <form hx-post="/intake/{{$role}}/replace" hx-encoding="multipart/form-data" hx-target="#{{.SlotID}}" hx-swap="outerHTML">
+          <input type="hidden" name="session_id" value="{{.SessionID}}">
+          <input type="file" name="file" accept=".csv" class="file-input" required>
+          <button type="submit" class="btn btn-sm btn-outline">Replace File</button>
+        </form>
+      </div>
+    {{end}}
+  {{else}}
+    {{/* No file uploaded yet */}}
+    <div class="slot-empty">
+      <p class="empty-text">No file selected</p>
+    </div>
+    <div class="slot-actions">
+      <form hx-post="/intake/{{$role}}" hx-encoding="multipart/form-data" hx-target="#{{.SlotID}}" hx-swap="outerHTML">
+        <input type="hidden" name="session_id" value="{{.SessionID}}">
+        <input type="file" name="file" accept=".csv" class="file-input" required>
+        <button type="submit" class="btn">Upload &amp; Validate</button>
+      </form>
+    </div>
+  {{end}}
+</div>

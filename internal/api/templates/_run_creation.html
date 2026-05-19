@@ -1,0 +1,39 @@
+{{/* Run creation section - shows button and status */}}
+<div class="run-creation" id="run-creation">
+  <h3>Start Reconciliation Run</h3>
+
+  {{if .RunCreated}}
+    <div class="run-success">
+      <strong>Run created successfully!</strong><br>
+      {{.RunCreatedMsg}}<br>
+      <span style="font-size:0.85rem;">
+        Bank: {{.BankFilename}} ({{.BankAccepted}} accepted rows)<br>
+        Ledger: {{.LedgerFilename}} ({{.LedgerAccepted}} accepted rows)
+      </span>
+    </div>
+    <p style="margin-top:0.75rem;">
+      <a href="/" class="btn">&larr; Back to Dashboard</a>
+    </p>
+  {{else}}
+    {{if .RunError}}
+      <div class="run-error">{{.RunError}}</div>
+    {{end}}
+
+    <form hx-post="/intake/create-run" hx-target="#run-creation" hx-swap="outerHTML">
+      <input type="hidden" name="session_id" value="{{.SessionID}}">
+      <button type="submit" class="btn" {{if not .CanCreateRun}}disabled{{end}}>
+        {{if .Busy}}Processing...{{else}}Start Run{{end}}
+      </button>
+    </form>
+
+    {{if not .BothPresent}}
+      <p style="font-size:0.8rem;color:#888;margin-top:0.5rem;">Upload both CSV files to start a run.</p>
+    {{else if not .CanCreateRun}}
+      <p style="font-size:0.8rem;color:#888;margin-top:0.5rem;">
+        {{if .Busy}}Validation or run creation in progress...{{else}}Both files must be valid with at least one accepted row each.{{end}}
+      </p>
+    {{else}}
+      <p style="font-size:0.8rem;color:#28a745;margin-top:0.5rem;">Both files validated. Ready to start run.</p>
+    {{end}}
+  {{end}}
+</div>

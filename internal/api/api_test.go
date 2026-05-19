@@ -1,0 +1,435 @@
+package api
+
+import (
+	"bytes"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/fakhriaunur/rekon/internal/app"
+	"github.com/fakhriaunur/rekon/internal/ingest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func setupTestHandler(t *testing.T) *IntakeHandler {
+	t.Helper()
+	intakeSvc := app.NewIntakeService("IDR")
+	h, err := NewIntakeHandler(intakeSvc)
+	require.NoError(t, err)
+	return h
+}
+
+func TestIntakePageRenders(t *testing.T) {
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/intake", nil)
+	rec := httptest.NewRecorder()
+	h.IntakePage(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "New Reconciliation Run")
+	assert.Contains(t, body, "Bank Statement CSV")
+	assert.Contains(t, body, "Internal Ledger CSV")
+	assert.Contains(t, body, "Source Pair")
+	assert.Contains(t, body, "IDR Bank Statement")
+	assert.Contains(t, body, "IDR Internal Ledger Export")
+}
+
+func TestIntakePageShowsSourcePairAndSlotLabels(t *testing.T) {
+	// VAL-INTAKE-001, VAL-INTAKE-014: Single-pair intake with clear slot labels
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/intake", nil)
+	rec := httptest.NewRecorder()
+	h.IntakePage(rec, req)
+
+	body := rec.Body.String()
+	// Exactly one source pair visible
+	assert.Contains(t, body, "Bank Statement CSV")
+	assert.Contains(t, body, "Internal Ledger CSV")
+	assert.Contains(t, body, "External")
+	assert.Contains(t, body, "Internal")
+	// No extra source slots
+	assert.NotContains(t, body, "Source 3")
+	assert.NotContains(t, body, "Third")
+}
+
+func TestRunCreationBlockedWithoutBothFiles(t *testing.T) {
+	// VAL-INTAKE-002: Run creation blocked until both files present
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/intake", nil)
+	rec := httptest.NewRecorder()
+	h.IntakePage(rec, req)
+
+	body := rec.Body.String()
+	// Run creation should be disabled
+	assert.Contains(t, body, "disabled")
+	assert.Contains(t, body, "Upload both CSV files to start a run")
+}
+
+func TestFileUploadSuccess(t *testing.T) {
+	h := setupTestHandler(t)
+
+	// Create a session first.
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Create a multipart form with a valid CSV file.
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fileWriter, _ := writer.CreateFormFile("file", "test.csv")
+	_, _ = io.Copy(fileWriter, strings.NewReader("reference,amount,date,description\nINV-001,100000.00,2026-05-01,Test"))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadBank(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Bank Statement CSV")
+	assert.Contains(t, body, "test.csv")
+	assert.Contains(t, body, "1")
+	assert.Contains(t, body, "Accepted")
+}
+
+func TestSchemaValidationShowsFileSpecificError(t *testing.T) {
+	// VAL-INTAKE-004: Schema failures identify which file is invalid
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fileWriter, _ := writer.CreateFormFile("file", "bad.csv")
+	_, _ = io.Copy(fileWriter, strings.NewReader("reference,amount\nINV-001,100000.00"))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadBank(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Bank Statement CSV")
+	assert.Contains(t, body, "missing required columns")
+	assert.Contains(t, body, "date")
+}
+
+func TestRejectedRowsShownWithActionableReasons(t *testing.T) {
+	// VAL-INTAKE-006: Rejected rows visible with actionable reasons
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload a CSV with invalid rows.
+	csv := "reference,amount,date,description\nINV-001,100000.00,2026-05-01,Valid\n,200000.00,2026-05-02,Missing ref\nINV-003,bad-amount,2026-05-03,Bad amt"
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fileWriter, _ := writer.CreateFormFile("file", "mixed.csv")
+	_, _ = io.Copy(fileWriter, strings.NewReader(csv))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/ledger", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadLedger(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Rejected")
+	assert.Contains(t, body, "View 2 rejected row(s)")
+}
+
+func TestRejectionsEndpointReturnsDetails(t *testing.T) {
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload CSV with rejected rows.
+	csv := "reference,amount,date,description\nINV-001,100000.00,2026-05-01,Valid\n,200000.00,2026-05-02,Missing ref"
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fileWriter, _ := writer.CreateFormFile("file", "reject.csv")
+	_, _ = io.Copy(fileWriter, strings.NewReader(csv))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	_ = httptest.NewRecorder()
+	h.UploadBank(httptest.NewRecorder(), req)
+
+	// Now fetch rejections.
+	req2 := httptest.NewRequest("GET", "/intake/rejections?session_id="+sessionID+"&role=bank", nil)
+	rec2 := httptest.NewRecorder()
+	h.RejectedRows(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body := rec2.Body.String()
+	assert.Contains(t, body, "Rejected Rows (1)")
+	assert.Contains(t, body, "reference is required")
+	assert.Contains(t, body, ",200000.00,2026-05-02,Missing ref")
+}
+
+func TestPartialRejectionStillPermitsRun(t *testing.T) {
+	// VAL-INTAKE-007: Partial rejection still permits run when valid rows remain
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload bank (all valid)
+	csv1 := "reference,amount,date,description\nB-001,100000.00,2026-05-01,Valid"
+	var buf1 bytes.Buffer
+	w1 := multipart.NewWriter(&buf1)
+	_ = w1.WriteField("session_id", sessionID)
+	fw1, _ := w1.CreateFormFile("file", "bank.csv")
+	_, _ = io.Copy(fw1, strings.NewReader(csv1))
+	w1.Close()
+	req1 := httptest.NewRequest("POST", "/intake/bank", &buf1)
+	req1.Header.Set("Content-Type", w1.FormDataContentType())
+	h.UploadBank(httptest.NewRecorder(), req1)
+
+	// Upload ledger (mixed - has rejections but valid rows remain)
+	csv2 := "reference,amount,date,description\nL-001,200000.00,2026-05-01,Valid\n,300000.00,2026-05-02,Bad ref"
+	var buf2 bytes.Buffer
+	w2 := multipart.NewWriter(&buf2)
+	_ = w2.WriteField("session_id", sessionID)
+	fw2, _ := w2.CreateFormFile("file", "ledger.csv")
+	_, _ = io.Copy(fw2, strings.NewReader(csv2))
+	w2.Close()
+	req2 := httptest.NewRequest("POST", "/intake/ledger", &buf2)
+	req2.Header.Set("Content-Type", w2.FormDataContentType())
+	h.UploadLedger(httptest.NewRecorder(), req2)
+
+	// Check session - should be able to create run.
+	// Bank: 1 accepted, Ledger: 1 accepted
+	session := h.intakeSvc.GetSession(sessionID)
+	require.NotNil(t, session)
+	assert.True(t, session.CanCreateRun(), "should be able to create run with partial rejections")
+	assert.NotNil(t, session.Bank)
+	assert.NotNil(t, session.Ledger)
+	assert.Equal(t, 1, session.Bank.AcceptedRows)
+	assert.Equal(t, 1, session.Ledger.AcceptedRows)
+	assert.True(t, session.Ledger.RejectedRows > 0)
+}
+
+func TestZeroValidRowsBlocksRunCreation(t *testing.T) {
+	// VAL-INTAKE-008: Zero-valid-row state blocks run creation
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload bank CSV with zero valid rows.
+	csv := "reference,amount,date,description\n,100000.00,2026-05-01,No ref\nINV-002,,2026-05-02,No amt"
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fileWriter, _ := writer.CreateFormFile("file", "bad.csv")
+	_, _ = io.Copy(fileWriter, strings.NewReader(csv))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadBank(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "has no valid rows")
+
+	session := h.intakeSvc.GetSession(sessionID)
+	require.NotNil(t, session)
+	assert.False(t, session.CanCreateRun(), "should not create run with zero valid rows")
+}
+
+func TestReplaceFileRecoversFromFailure(t *testing.T) {
+	// VAL-INTAKE-009: Analyst can recover from validation failure without resetting
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload invalid bank CSV (missing date column).
+	var buf1 bytes.Buffer
+	w1 := multipart.NewWriter(&buf1)
+	_ = w1.WriteField("session_id", sessionID)
+	fw1, _ := w1.CreateFormFile("file", "bad.csv")
+	_, _ = io.Copy(fw1, strings.NewReader("reference,amount\nINV-001,100000.00"))
+	w1.Close()
+	req1 := httptest.NewRequest("POST", "/intake/bank", &buf1)
+	req1.Header.Set("Content-Type", w1.FormDataContentType())
+	h.UploadBank(httptest.NewRecorder(), req1)
+
+	// Bank should be invalid.
+	session := h.intakeSvc.GetSession(sessionID)
+	require.NotNil(t, session)
+	require.NotNil(t, session.Bank)
+	assert.False(t, session.Bank.Valid)
+	assert.False(t, session.CanCreateRun())
+
+	// Upload ledger (valid) - this should not be lost.
+	var buf2 bytes.Buffer
+	w2 := multipart.NewWriter(&buf2)
+	_ = w2.WriteField("session_id", sessionID)
+	fw2, _ := w2.CreateFormFile("file", "ledger.csv")
+	_, _ = io.Copy(fw2, strings.NewReader("reference,amount,date,description\nL-001,100000.00,2026-05-01,Valid"))
+	w2.Close()
+	req2 := httptest.NewRequest("POST", "/intake/ledger", &buf2)
+	req2.Header.Set("Content-Type", w2.FormDataContentType())
+	h.UploadLedger(httptest.NewRecorder(), req2)
+
+	// Now replace bank with valid CSV.
+	var buf3 bytes.Buffer
+	w3 := multipart.NewWriter(&buf3)
+	_ = w3.WriteField("session_id", sessionID)
+	fw3, _ := w3.CreateFormFile("file", "bank-fixed.csv")
+	_, _ = io.Copy(fw3, strings.NewReader("reference,amount,date,description\nB-001,100000.00,2026-05-01,Fixed"))
+	w3.Close()
+	req3 := httptest.NewRequest("POST", "/intake/bank/replace", &buf3)
+	req3.Header.Set("Content-Type", w3.FormDataContentType())
+	rec3 := httptest.NewRecorder()
+	h.ReplaceBank(rec3, req3)
+
+	// Both files should be valid now.
+	session = h.intakeSvc.GetSession(sessionID)
+	require.NotNil(t, session)
+	require.NotNil(t, session.Bank)
+	require.NotNil(t, session.Ledger)
+	assert.True(t, session.Bank.Valid)
+	assert.Equal(t, "bank-fixed.csv", session.Bank.Filename)
+	assert.True(t, session.Ledger.Valid)
+	assert.Equal(t, "ledger.csv", session.Ledger.Filename)
+	assert.True(t, session.CanCreateRun(), "after replacing, should be able to create run")
+}
+
+func TestDuplicateSubmitPrevented(t *testing.T) {
+	// VAL-INTAKE-010: Run start enters busy state and prevents duplicate submission
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload both files.
+	uploadFile := func(role string, content string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.WriteField("session_id", sessionID)
+		fw, _ := w.CreateFormFile("file", "test.csv")
+		_, _ = io.Copy(fw, strings.NewReader(content))
+		w.Close()
+		path := "/intake/" + role
+		req := httptest.NewRequest("POST", path, &buf)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		if role == "bank" {
+			h.UploadBank(httptest.NewRecorder(), req)
+		} else {
+			h.UploadLedger(httptest.NewRecorder(), req)
+		}
+	}
+	uploadFile("bank", "reference,amount,date,description\nB-001,100000.00,2026-05-01,Bank")
+	uploadFile("ledger", "reference,amount,date,description\nL-001,100000.00,2026-05-01,Ledger")
+
+	// First create-run should succeed.
+	req1 := httptest.NewRequest("POST", "/intake/create-run", strings.NewReader("session_id="+sessionID))
+	req1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec1 := httptest.NewRecorder()
+	h.CreateRun(rec1, req1)
+	assert.Equal(t, http.StatusOK, rec1.Code)
+	assert.Contains(t, rec1.Body.String(), "Run created successfully")
+
+	// Session should be busy now.
+	session := h.intakeSvc.GetSession(sessionID)
+	require.NotNil(t, session)
+	assert.True(t, session.Busy)
+
+	// Second create-run should be blocked.
+	req2 := httptest.NewRequest("POST", "/intake/create-run", strings.NewReader("session_id="+sessionID))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec2 := httptest.NewRecorder()
+	h.CreateRun(rec2, req2)
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	// Should return busy state or disabled form.
+	body := rec2.Body.String()
+	assert.Contains(t, body, "Processing...")
+}
+
+func TestFilenameVisibleAfterUpload(t *testing.T) {
+	// VAL-INTAKE-015: Selected filenames remain visible through validation
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	_ = writer.WriteField("session_id", sessionID)
+	fw, _ := writer.CreateFormFile("file", "my-bank-statement.csv")
+	_, _ = io.Copy(fw, strings.NewReader("reference,amount,date,description\nINV-001,100000.00,2026-05-01,Test"))
+	writer.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadBank(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "my-bank-statement.csv")
+}
+
+func TestCanCreateRunOnlyWhenBothFilesValid(t *testing.T) {
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Initially should not be able to create run.
+	session := h.intakeSvc.GetSession(sessionID)
+	assert.False(t, session.CanCreateRun())
+
+	// Upload only bank - still blocked.
+	var buf1 bytes.Buffer
+	w1 := multipart.NewWriter(&buf1)
+	_ = w1.WriteField("session_id", sessionID)
+	fw1, _ := w1.CreateFormFile("file", "bank.csv")
+	_, _ = io.Copy(fw1, strings.NewReader("reference,amount,date,description\nB-001,100000.00,2026-05-01,Bank"))
+	w1.Close()
+	req1 := httptest.NewRequest("POST", "/intake/bank", &buf1)
+	req1.Header.Set("Content-Type", w1.FormDataContentType())
+	h.UploadBank(httptest.NewRecorder(), req1)
+
+	session = h.intakeSvc.GetSession(sessionID)
+	assert.False(t, session.CanCreateRun())
+
+	// Upload ledger with invalid schema.
+	var buf2 bytes.Buffer
+	w2 := multipart.NewWriter(&buf2)
+	_ = w2.WriteField("session_id", sessionID)
+	fw2, _ := w2.CreateFormFile("file", "bad-ledger.csv")
+	_, _ = io.Copy(fw2, strings.NewReader("reference,amount\nL-001,100000.00"))
+	w2.Close()
+	req2 := httptest.NewRequest("POST", "/intake/ledger", &buf2)
+	req2.Header.Set("Content-Type", w2.FormDataContentType())
+	h.UploadLedger(httptest.NewRecorder(), req2)
+
+	session = h.intakeSvc.GetSession(sessionID)
+	assert.False(t, session.CanCreateRun())
+
+	// Replace with valid ledger.
+	var buf3 bytes.Buffer
+	w3 := multipart.NewWriter(&buf3)
+	_ = w3.WriteField("session_id", sessionID)
+	fw3, _ := w3.CreateFormFile("file", "good-ledger.csv")
+	_, _ = io.Copy(fw3, strings.NewReader("reference,amount,date,description\nL-001,100000.00,2026-05-01,Good"))
+	w3.Close()
+	req3 := httptest.NewRequest("POST", "/intake/ledger/replace", &buf3)
+	req3.Header.Set("Content-Type", w3.FormDataContentType())
+	h.ReplaceLedger(httptest.NewRecorder(), req3)
+
+	session = h.intakeSvc.GetSession(sessionID)
+	assert.True(t, session.CanCreateRun())
+}
+
+func TestFileRoleLabels(t *testing.T) {
+	// Test ingest FileRole labels.
+	assert.Equal(t, "bank", ingest.FileBank.String())
+	assert.Equal(t, "ledger", ingest.FileLedger.String())
+	assert.Equal(t, "Bank Statement CSV", ingest.FileBank.Label())
+	assert.Equal(t, "Internal Ledger CSV", ingest.FileLedger.Label())
+}

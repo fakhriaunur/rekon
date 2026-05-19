@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rekon — New Reconciliation Run</title>
+  <script src="/static/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+    .container { max-width: 800px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+    .source-pair { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; margin-bottom: 1.5rem; }
+    .source-pair h2 { font-size: 1.1rem; margin-bottom: 0.5rem; }
+    .source-pair p { font-size: 0.85rem; color: #666; }
+    .file-slots { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 1.5rem; }
+    .file-slot { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }
+    .slot-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem; }
+    .slot-header h3 { font-size: 1rem; margin: 0; }
+    .slot-role-badge { font-size: 0.75rem; background: #e9ecef; padding: 0.15rem 0.5rem; border-radius: 4px; color: #555; }
+    .slot-empty { padding: 0.5rem 0; }
+    .empty-text { color: #999; font-style: italic; font-size: 0.85rem; }
+    .slot-actions { margin-top: 0.5rem; }
+    .file-input { font-size: 0.85rem; }
+    .btn { display: inline-block; padding: 0.4rem 0.8rem; font-size: 0.85rem; border: 1px solid #0066cc; background: #0066cc; color: #fff; border-radius: 4px; cursor: pointer; text-decoration: none; }
+    .btn-sm { padding: 0.3rem 0.6rem; font-size: 0.8rem; }
+    .btn-outline { background: #fff; color: #0066cc; }
+    .btn:hover { opacity: 0.9; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; border-color: #aaa; background: #aaa; }
+    .validation-error { background: #f8d7da; border: 1px solid #f5c6cb; color: #721c24; padding: 0.75rem; border-radius: 4px; margin: 0.5rem 0; font-size: 0.85rem; }
+    .error-text { margin: 0; }
+    .validation-summary { padding: 0.5rem 0; }
+    .filename-display { font-size: 0.85rem; margin-bottom: 0.5rem; color: #333; }
+    .stats { display: flex; gap: 1rem; margin: 0.5rem 0; }
+    .stat { text-align: center; background: #f8f9fa; padding: 0.5rem 1rem; border-radius: 6px; min-width: 80px; }
+    .stat-value { display: block; font-size: 1.25rem; font-weight: 700; color: #333; }
+    .stat-label { display: block; font-size: 0.7rem; color: #888; text-transform: uppercase; letter-spacing: 0.5px; }
+    .stat-accepted .stat-value { color: #28a745; }
+    .stat-rejected .stat-value { color: #dc3545; }
+    .rejections-link { font-size: 0.8rem; margin-top: 0.25rem; }
+    .rejections-link a { color: #dc3545; cursor: pointer; }
+    .rejections-link a:hover { text-decoration: underline; }
+    .rejected-rows { margin-top: 0.5rem; background: #fff3f3; border: 1px solid #f5c6cb; border-radius: 4px; padding: 0.5rem; }
+    .rejected-rows table { width: 100%; font-size: 0.8rem; border-collapse: collapse; }
+    .rejected-rows th, .rejected-rows td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid #f5c6cb; }
+    .rejected-rows th { font-weight: 600; color: #721c24; }
+    .zero-valid-msg { background: #fff3cd; border: 1px solid #ffc107; color: #856404; padding: 0.75rem; border-radius: 4px; font-size: 0.85rem; margin: 0.5rem 0; }
+    .run-creation { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; }
+    .run-creation h3 { font-size: 1rem; margin-bottom: 0.5rem; }
+    .run-error { background: #f8d7da; border: 1px solid #f5c6cb; color: #721c24; padding: 0.75rem; border-radius: 4px; font-size: 0.85rem; margin: 0.5rem 0; }
+    .run-success { background: #d4edda; border: 1px solid #c3e6cb; color: #155724; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.9rem; }
+    .nav { margin-top: 1.5rem; font-size: 0.85rem; }
+    .nav a { color: #0066cc; text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+    .htmx-request .btn { opacity: 0.6; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>New Reconciliation Run</h1>
+    <p class="subtitle">Upload source files and create a reconciliation run</p>
+
+    <div class="source-pair">
+      <h2>Source Pair</h2>
+      <p>IDR Bank Statement ↔ IDR Internal Ledger Export</p>
+    </div>
+
+    <div id="intake-content">
+      <div class="file-slots">
+        {{template "_file_slot.html" dict "SessionID" .SessionID "SlotID" "bank-slot" "Role" "bank" "Validation" .Bank}}
+        {{template "_file_slot.html" dict "SessionID" .SessionID "SlotID" "ledger-slot" "Role" "ledger" "Validation" .Ledger}}
+      </div>
+
+      <div id="run-creation">
+        {{template "_run_creation.html" .}}
+      </div>
+    </div>
+
+    <div class="nav">
+      <a href="/">&larr; Back to Dashboard</a>
+    </div>
+  </div>
+</body>
+</html>
