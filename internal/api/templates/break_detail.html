@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rekon — Break Detail</title>
+  <script src="/static/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; margin-bottom: 1rem; }
+    .card h2 { font-size: 1.1rem; margin-bottom: 0.75rem; }
+    .card p { font-size: 0.85rem; color: #555; }
+    .card h3 { font-size: 0.95rem; margin-bottom: 0.5rem; color: #333; }
+
+    /* Badges */
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .badge-orphan-ext { background: #fff3cd; color: #856404; }
+    .badge-orphan-int { background: #cce5ff; color: #004085; }
+    .badge-mismatch { background: #f8d7da; color: #721c24; }
+    .badge-open { background: #e9ecef; color: #495057; }
+    .badge-review { background: #cce5ff; color: #004085; }
+    .badge-resolved { background: #d4edda; color: #155724; }
+    .badge-closed { background: #e9ecef; color: #6c757d; }
+
+    /* Layout */
+    .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    .detail-field { margin-bottom: 0.75rem; }
+    .detail-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; color: #888; font-weight: 600; }
+    .detail-value { font-size: 0.9rem; margin-top: 0.15rem; }
+
+    /* Actions */
+    .action-group { margin-bottom: 1rem; padding-bottom: 1rem; border-bottom: 1px solid #eee; }
+    .action-group:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+    .action-group h3 { margin-bottom: 0.5rem; }
+    .form-row { display: flex; gap: 0.5rem; align-items: flex-end; margin-bottom: 0.5rem; flex-wrap: wrap; }
+    .form-row label { font-size: 0.8rem; color: #555; }
+    .form-row input, .form-row select, .form-row textarea { padding: 0.4rem 0.6rem; font-size: 0.85rem; border: 1px solid #ccc; border-radius: 4px; }
+    .form-row textarea { width: 100%; min-height: 60px; resize: vertical; }
+    .btn { display: inline-block; padding: 0.4rem 0.8rem; font-size: 0.85rem; border: 1px solid #0066cc; background: #0066cc; color: #fff; border-radius: 4px; cursor: pointer; text-decoration: none; }
+    .btn-sm { padding: 0.3rem 0.6rem; font-size: 0.8rem; }
+    .btn-outline { background: #fff; color: #0066cc; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; border-color: #aaa; background: #aaa; }
+    .btn-danger { background: #dc3545; border-color: #dc3545; }
+
+    /* Error banner */
+    .error-banner { background: #f8d7da; border: 1px solid #f5c6cb; color: #721c24; padding: 0.75rem; border-radius: 4px; margin-bottom: 1rem; font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center; }
+    .error-banner .dismiss { cursor: pointer; font-size: 1.2rem; line-height: 1; }
+
+    /* Comments */
+    .comment-list { margin-top: 0.5rem; }
+    .comment { padding: 0.75rem; background: #f8f9fa; border: 1px solid #eee; border-radius: 6px; margin-bottom: 0.5rem; }
+    .comment-header { display: flex; justify-content: space-between; font-size: 0.8rem; color: #555; margin-bottom: 0.25rem; }
+    .comment-author { font-weight: 600; color: #333; }
+    .comment-time { color: #999; }
+    .comment-body { font-size: 0.85rem; line-height: 1.4; }
+    .empty-comments { color: #999; font-style: italic; font-size: 0.85rem; padding: 1rem; text-align: center; }
+
+    /* Navigation */
+    .nav { margin-top: 1.5rem; font-size: 0.85rem; }
+    .nav a { color: #0066cc; text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+
+    /* Ref text */
+    .ref-text { font-family: monospace; font-size: 0.85rem; }
+    .amt-text { font-family: monospace; font-size: 0.85rem; }
+
+    .meta-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 0.5rem; }
+
+    /* Controls section */
+    .controls { margin-top: 1rem; }
+
+    /* Htmx loading */
+    .htmx-request .btn { opacity: 0.6; }
+
+    /* Type-specific context */
+    .type-context { background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; padding: 0.75rem; margin: 0.5rem 0; }
+    .type-context .src-label { font-size: 0.75rem; color: #888; }
+
+    @media (max-width: 640px) {
+      .detail-grid { grid-template-columns: 1fr; }
+      .meta-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Break Case Detail</h1>
+    <p class="subtitle">Investigate and resolve the break</p>
+
+    {{/* Error banner placeholder */}}
+    <div id="error-banner"></div>
+
+    {{/* Case identity */}}
+    <div class="card">
+      <h2>Case Information</h2>
+      <div class="meta-grid">
+        <div class="detail-field">
+          <div class="detail-label">Case ID</div>
+          <div class="detail-value"><code>{{.Case.ID}}</code></div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Type</div>
+          <div class="detail-value">
+            {{if eq .Case.Type "orphan external"}}
+              <span class="badge badge-orphan-ext">{{.Case.Type}}</span>
+            {{else if eq .Case.Type "orphan internal"}}
+              <span class="badge badge-orphan-int">{{.Case.Type}}</span>
+            {{else}}
+              <span class="badge badge-mismatch">{{.Case.Type}}</span>
+            {{end}}
+          </div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Status</div>
+          <div class="detail-value" id="status-display">
+            {{if eq .Case.Status.String "open"}}
+              <span class="badge badge-open">{{.Case.Status.String}}</span>
+            {{else if eq .Case.Status.String "under review"}}
+              <span class="badge badge-review">{{.Case.Status.String}}</span>
+            {{else if eq .Case.Status.String "resolved"}}
+              <span class="badge badge-resolved">{{.Case.Status.String}}</span>
+            {{else}}
+              <span class="badge badge-closed">{{.Case.Status.String}}</span>
+            {{end}}
+          </div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Owner</div>
+          <div class="detail-value" id="owner-display">
+            {{if .Case.Owner}}
+              <strong>{{.Case.Owner}}</strong>
+            {{else}}
+              <em style="color:#999;">Unassigned</em>
+            {{end}}
+          </div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Created</div>
+          <div class="detail-value">{{.Case.CreatedAt.Format "2006-01-02 15:04 MST"}}</div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Updated</div>
+          <div class="detail-value">{{.Case.UpdatedAt.Format "2006-01-02 15:04 MST"}}</div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Run ID</div>
+          <div class="detail-value"><code>{{.Case.RunID}}</code></div>
+        </div>
+        <div class="detail-field">
+          <div class="detail-label">Break Reason</div>
+          <div class="detail-value" style="font-size:0.85rem;">{{.Case.Reason}}</div>
+        </div>
+      </div>
+    </div>
+
+    {{/* Type-specific context */}}
+    <div class="card">
+      <h2>References &amp; Amounts</h2>
+      <div class="type-context">
+        <div class="detail-grid">
+          <div class="detail-field">
+            <div class="detail-label">External Reference</div>
+            <div class="detail-value ref-text">{{.Case.ExternalRef}}</div>
+          </div>
+          <div class="detail-field">
+            <div class="detail-label">Internal Reference</div>
+            <div class="detail-value ref-text">{{.Case.InternalRef}}</div>
+          </div>
+          <div class="detail-field">
+            <div class="detail-label">External Amount</div>
+            <div class="detail-value amt-text">{{.Case.ExternalAmt}}</div>
+          </div>
+          <div class="detail-field">
+            <div class="detail-label">Internal Amount</div>
+            <div class="detail-value amt-text">{{.Case.InternalAmt}}</div>
+          </div>
+        </div>
+        <p style="margin-top:0.5rem;font-size:0.85rem;color:#888;">{{.TypeSpecificContext}}</p>
+      </div>
+    </div>
+
+    {{/* Action controls */}}
+    <div class="card">
+      <h2>Actions</h2>
+
+      {{/* Assign/Reassign owner */}}
+      <div class="action-group" id="action-assign">
+        <h3>Assign Owner</h3>
+        <div id="owner-section">
+          {{template "_break_owner.html" dict "Case" .Case "Owner" .Case.Owner}}
+        </div>
+        <div class="form-row">
+          <form hx-post="/runs/{{.Case.RunID}}/breaks/{{.Case.ID}}/assign"
+                hx-target="#owner-section" hx-swap="innerHTML"
+                hx-on::after-request="if(event.detail.successful) this.querySelector('input[name=owner]').value=''">
+            <input type="hidden" name="session_id" value="">
+            <label>Analyst Name:</label>
+            <input type="text" name="owner" placeholder="e.g. Alice" required>
+            <button type="submit" class="btn btn-sm">Assign</button>
+          </form>
+        </div>
+      </div>
+
+      {{/* Status transition */}}
+      <div class="action-group" id="action-status">
+        <h3>Change Status</h3>
+        <div id="status-section">
+          {{template "_break_status_controls.html" dict "Case" .Case "Transitions" .Transitions}}
+        </div>
+      </div>
+
+      {{/* Add comment */}}
+      <div class="action-group" id="action-comment">
+        <h3>Add Comment</h3>
+        <div class="form-row">
+          <form hx-post="/runs/{{.Case.RunID}}/breaks/{{.Case.ID}}/comment"
+                hx-target="#comment-section" hx-swap="innerHTML"
+                hx-on::after-request="if(event.detail.successful) { this.querySelector('input[name=author]').value=''; this.querySelector('textarea[name=message]').value=''; }">
+            <input type="hidden" name="session_id" value="">
+            <div style="display:flex;flex-direction:column;gap:0.5rem;width:100%;">
+              <input type="text" name="author" placeholder="Your name" required style="max-width:200px;">
+              <textarea name="message" placeholder="Add a comment..." required></textarea>
+              <button type="submit" class="btn btn-sm">Post Comment</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    {{/* Comments */}}
+    <div class="card">
+      <h2>Comments</h2>
+      <div id="comment-section">
+        {{template "_comment_list.html" dict "CaseID" .Case.ID "Comments" .Comments}}
+      </div>
+    </div>
+
+    <div class="nav">
+      <a href="/runs/{{.Case.RunID}}/breaks">&larr; Back to Break Queue</a>
+      &middot;
+      <a href="/runs/{{.Case.RunID}}">Back to Run Detail</a>
+      &middot;
+      <a href="/">Dashboard</a>
+    </div>
+  </div>
+</body>
+</html>

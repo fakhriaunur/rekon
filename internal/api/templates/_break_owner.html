@@ -1,0 +1,8 @@
+{{/* Owner display fragment - updated on assignment */}}
+<div id="owner-display-fragment">
+  {{if .Owner}}
+    <p style="font-size:0.9rem;"><strong>Current Owner:</strong> {{.Owner}}</p>
+  {{else}}
+    <p style="font-size:0.9rem;color:#999;"><strong>Current Owner:</strong> <em>Unassigned</em></p>
+  {{end}}
+</div>

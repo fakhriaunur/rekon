@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fakhriaunur/rekon/internal/ingest"
+	"github.com/fakhriaunur/rekon/internal/investigation"
 	"github.com/fakhriaunur/rekon/internal/money"
 	"github.com/fakhriaunur/rekon/internal/recon"
 	"github.com/fakhriaunur/rekon/internal/repo"
@@ -429,6 +430,156 @@ func newRunID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// ---------------------------------------------------------------------------
+// AppInvestigationService — application-level wrapper for break workflow
+// ---------------------------------------------------------------------------
+
+// AppInvestigationService provides break workflow operations with
+// template-friendly data formatting.
+type AppInvestigationService struct {
+	svc   *investigation.Service
+	store *repo.BreakStore
+}
+
+// NewAppInvestigationService creates a new investigation service.
+func NewAppInvestigationService(store *repo.BreakStore) *AppInvestigationService {
+	return &AppInvestigationService{
+		svc:   investigation.NewService(store),
+		store: store,
+	}
+}
+
+// MaterializeBreaks creates break cases from residual seeds.
+func (s *AppInvestigationService) MaterializeBreaks(runID string, seeds []recon.BreakSeed) ([]investigation.Case, error) {
+	return s.svc.MaterializeBreaks(runID, seeds)
+}
+
+// GetCase retrieves a break case by ID.
+func (s *AppInvestigationService) GetCase(id string) (*investigation.Case, error) {
+	return s.svc.GetCase(id)
+}
+
+// ListUnresolvedCasesByRun returns unresolved cases for a run, oldest first.
+func (s *AppInvestigationService) ListUnresolvedCasesByRun(runID string) ([]investigation.Case, error) {
+	return s.svc.ListUnresolvedCasesByRun(runID)
+}
+
+// ListCasesByRun returns all cases for a run.
+func (s *AppInvestigationService) ListCasesByRun(runID string) ([]investigation.Case, error) {
+	return s.svc.ListCasesByRun(runID)
+}
+
+// AssignOwner assigns or reassigns an owner to a break case.
+func (s *AppInvestigationService) AssignOwner(caseID, owner string) (*investigation.Case, error) {
+	return s.svc.AssignOwner(caseID, owner)
+}
+
+// ChangeStatus transitions the case to a new status.
+func (s *AppInvestigationService) ChangeStatus(caseID, statusStr string) (*investigation.Case, error) {
+	newStatus, err := investigation.ParseStatus(statusStr)
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.ChangeStatus(caseID, newStatus)
+}
+
+// AddComment adds a timestamped comment to a break case.
+func (s *AppInvestigationService) AddComment(caseID, author, message string) (*investigation.Comment, error) {
+	return s.svc.AddComment(caseID, author, message)
+}
+
+// GetComments returns comments for a break case, oldest first.
+func (s *AppInvestigationService) GetComments(caseID string) ([]investigation.Comment, error) {
+	return s.svc.GetComments(caseID)
+}
+
+// CaseRow is a display-ready break case row for the queue template.
+type CaseRow struct {
+	ID          string
+	RunID       string
+	Type        string
+	TypeBadge   string // CSS class for the type badge
+	Owner       string
+	Status      string
+	StatusBadge string
+	RefSummary  string
+	CreatedAt   string
+	Age         string // human-readable age
+}
+
+// ToCaseRows converts investigation cases to display-ready rows.
+func ToCaseRows(cases []investigation.Case) []CaseRow {
+	rows := make([]CaseRow, 0, len(cases))
+	for _, c := range cases {
+		badge := "badge-orphan-ext"
+		switch c.Type {
+		case "orphan external":
+			badge = "badge-orphan-ext"
+		case "orphan internal":
+			badge = "badge-orphan-int"
+		case "amount mismatch":
+			badge = "badge-mismatch"
+		}
+
+		statusBadge := ""
+		switch c.Status {
+		case investigation.StatusOpen:
+			statusBadge = "badge-open"
+		case investigation.StatusUnderReview:
+			statusBadge = "badge-review"
+		case investigation.StatusResolved:
+			statusBadge = "badge-resolved"
+		case investigation.StatusClosed:
+			statusBadge = "badge-closed"
+		}
+
+		refSummary := c.ExternalRef
+		if c.InternalRef != "" {
+			if refSummary != "" {
+				refSummary += " / "
+			}
+			refSummary += c.InternalRef
+		}
+		if refSummary == "" {
+			refSummary = "—"
+		}
+
+		age := time.Since(c.CreatedAt).Truncate(time.Minute).String()
+		if len(age) > 8 {
+			age = age[:len(age)-2] // remove "0s" suffix
+		}
+
+		owner := c.Owner
+		if owner == "" {
+			owner = "Unassigned"
+		}
+
+		rows = append(rows, CaseRow{
+			ID:          c.ID,
+			RunID:       c.RunID,
+			Type:        c.Type,
+			TypeBadge:   badge,
+			Owner:       owner,
+			Status:      c.Status.String(),
+			StatusBadge: statusBadge,
+			RefSummary:  refSummary,
+			CreatedAt:   c.CreatedAt.Format("2006-01-02 15:04"),
+			Age:         age,
+		})
+	}
+	return rows
+}
+
+// StatusTransitions returns the list of valid status transitions for display.
+func StatusTransitions(current investigation.Status) []string {
+	transitions := current.ValidTransitions()
+	labels := make([]string, len(transitions))
+	for i, t := range transitions {
+		labels[i] = t.String()
+	}
+	return labels
 }
 
 // Ensure imports are used.

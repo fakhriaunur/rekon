@@ -25,6 +25,20 @@ func (t BreakType) String() string {
 	}
 }
 
+// ShortType returns a compact DB-safe type label for the break type.
+func (t BreakType) ShortType() string {
+	switch t {
+	case BreakOrphanExternal:
+		return "orphan_external"
+	case BreakOrphanInternal:
+		return "orphan_internal"
+	case BreakAmountMismatch:
+		return "amount_mismatch"
+	default:
+		return "unknown"
+	}
+}
+
 // BreakSeed is one residual record or amount discrepancy produced by the engine.
 // Each seed maps to exactly one outcome bucket in the snapshot.
 type BreakSeed struct {
@@ -32,6 +46,35 @@ type BreakSeed struct {
 	ExternalRecord *Record // non-nil for orphan external and amount mismatch
 	InternalRecord *Record // non-nil for orphan internal and amount mismatch
 	Reason         string
+}
+
+// SeedID returns a deterministic, run-unique identifier for this break seed.
+// It is used to link workflow cases back to their originating seed.
+func (b *BreakSeed) SeedID() string {
+	switch b.Type {
+	case BreakOrphanExternal:
+		if b.ExternalRecord != nil {
+			return fmt.Sprintf("ext-%d", b.ExternalRecord.Identity.Sequence)
+		}
+		return "ext-unknown"
+	case BreakOrphanInternal:
+		if b.InternalRecord != nil {
+			return fmt.Sprintf("int-%d", b.InternalRecord.Identity.Sequence)
+		}
+		return "int-unknown"
+	case BreakAmountMismatch:
+		extSeq := "?"
+		intSeq := "?"
+		if b.ExternalRecord != nil {
+			extSeq = fmt.Sprintf("%d", b.ExternalRecord.Identity.Sequence)
+		}
+		if b.InternalRecord != nil {
+			intSeq = fmt.Sprintf("%d", b.InternalRecord.Identity.Sequence)
+		}
+		return fmt.Sprintf("mismatch-%s-%s", extSeq, intSeq)
+	default:
+		return "unknown"
+	}
 }
 
 // externalRef returns the external reference string if available.

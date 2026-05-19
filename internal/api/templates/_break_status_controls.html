@@ -1,0 +1,34 @@
+{{/* Status controls fragment - shows current status and valid transitions */}}
+<div id="status-controls-fragment">
+  <p style="font-size:0.9rem;">
+    <strong>Current Status:</strong>
+    {{if eq .Case.Status.String "open"}}
+      <span class="badge badge-open">{{.Case.Status.String}}</span>
+    {{else if eq .Case.Status.String "under review"}}
+      <span class="badge badge-review">{{.Case.Status.String}}</span>
+    {{else if eq .Case.Status.String "resolved"}}
+      <span class="badge badge-resolved">{{.Case.Status.String}}</span>
+    {{else}}
+      <span class="badge badge-closed">{{.Case.Status.String}}</span>
+    {{end}}
+  </p>
+
+  {{if gt (len .Transitions) 0}}
+  <div class="form-row" style="margin-top:0.5rem;">
+    <form hx-post="/runs/{{.Case.RunID}}/breaks/{{.Case.ID}}/status"
+          hx-target="#status-controls-fragment" hx-swap="outerHTML">
+      <input type="hidden" name="session_id" value="">
+      <label>Transition to:</label>
+      <select name="status" required>
+        <option value="">— Select —</option>
+        {{range $t := .Transitions}}
+          <option value="{{$t}}">{{$t}}</option>
+        {{end}}
+      </select>
+      <button type="submit" class="btn btn-sm">Change Status</button>
+    </form>
+  </div>
+  {{else}}
+    <p style="font-size:0.85rem;color:#888;margin-top:0.5rem;">No further transitions available from this status.</p>
+  {{end}}
+</div>

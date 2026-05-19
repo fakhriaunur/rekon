@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rekon — Break Investigation</title>
+  <script src="/static/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; margin-bottom: 1rem; }
+    .card h2 { font-size: 1.1rem; margin-bottom: 0.75rem; }
+    .card p { font-size: 0.85rem; color: #555; }
+
+    /* Badges */
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .badge-orphan-ext { background: #fff3cd; color: #856404; }
+    .badge-orphan-int { background: #cce5ff; color: #004085; }
+    .badge-mismatch { background: #f8d7da; color: #721c24; }
+    .badge-matched { background: #d4edda; color: #155724; }
+    .badge-open { background: #e9ecef; color: #495057; }
+    .badge-review { background: #cce5ff; color: #004085; }
+    .badge-resolved { background: #d4edda; color: #155724; }
+    .badge-closed { background: #e9ecef; color: #6c757d; }
+
+    /* Queue table */
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th { text-align: left; padding: 0.5rem; border-bottom: 2px solid #dee2e6; font-weight: 600; color: #555; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; }
+    td { padding: 0.5rem; border-bottom: 1px solid #eee; }
+    tr:hover { background: #f8f9fa; }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:hover { background: #e9ecef; }
+    a.row-link { text-decoration: none; color: inherit; display: block; }
+    .table-empty { text-align: center; padding: 2rem; color: #999; font-style: italic; }
+
+    /* KPI row */
+    .kpi-row { display: flex; gap: 1rem; flex-wrap: wrap; }
+    .kpi { text-align: center; background: #f8f9fa; padding: 1rem 1.5rem; border-radius: 8px; min-width: 140px; flex: 1; }
+    .kpi-value { display: block; font-size: 1.75rem; font-weight: 700; }
+    .kpi-label { display: block; font-size: 0.75rem; color: #888; text-transform: uppercase; letter-spacing: 0.5px; margin-top: 0.25rem; }
+    .kpi-warning .kpi-value { color: #dc3545; }
+    .kpi-success .kpi-value { color: #28a745; }
+    .kpi-neutral .kpi-value { color: #333; }
+    .kpi-muted .kpi-value { color: #999; }
+
+    /* Zero break state */
+    .zero-break { text-align: center; padding: 2rem; background: #d4edda; border: 1px solid #c3e6cb; border-radius: 8px; color: #155724; margin: 1rem 0; }
+    .zero-break-icon { font-size: 2rem; margin-bottom: 0.5rem; }
+    .zero-break h3 { font-size: 1.1rem; margin-bottom: 0.5rem; }
+    .zero-break p { font-size: 0.9rem; }
+
+    /* Status / Owner display */
+    .owner-text { font-size: 0.85rem; }
+    .unassigned { color: #999; font-style: italic; }
+    .ref-text { font-family: monospace; font-size: 0.85rem; }
+    .meta-text { font-size: 0.8rem; color: #888; }
+
+    /* Navigation */
+    .nav { margin-top: 1.5rem; font-size: 0.85rem; }
+    .nav a { color: #0066cc; text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+
+    /* Summary row */
+    .summary { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 0.75rem; }
+    .summary strong { font-size: 0.9rem; }
+    .summary-detail { font-size: 0.8rem; color: #888; }
+
+    @media (max-width: 640px) {
+      .kpi-row { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Break Investigation</h1>
+    <p class="subtitle">
+      {{if .Run}}Run: <code>{{.Run.ID}}</code>{{end}}
+      &middot; Unresolved versus snapshot totals
+    </p>
+
+    {{/* Run context */}}
+    {{if .Run}}
+    <div class="card">
+      <p style="font-size:0.85rem;color:#555;">
+        <strong>Run:</strong> <code>{{.Run.ID}}</code>
+        &middot; Bank: {{.Run.BankFilename}}
+        &middot; Ledger: {{.Run.LedgerFilename}}
+        &middot; Completed: {{.Run.CompletedAt.Format "2006-01-02 15:04"}}
+      </p>
+    </div>
+    {{end}}
+
+    {{/* KPI: Distinguish queue state from snapshot totals */}}
+    <div class="card">
+      <h2>Break Status</h2>
+      <div class="kpi-row">
+        <div class="kpi {{if gt .UnresolvedTotal 0}}kpi-warning{{else}}kpi-success{{end}}">
+          <span class="kpi-value">{{.UnresolvedTotal}}</span>
+          <span class="kpi-label">Currently Unresolved</span>
+        </div>
+        <div class="kpi kpi-muted">
+          <span class="kpi-value">{{.SnapshotTotal}}</span>
+          <span class="kpi-label">Snapshot Total (Historical)</span>
+        </div>
+      </div>
+      {{if .HasUnresolved}}
+      <p class="summary-detail">Queue shows only currently unresolved cases. Snapshot total includes all breaks captured at run time.</p>
+      {{end}}
+    </div>
+
+    {{/* Unresolved break queue */}}
+    {{if .HasUnresolved}}
+    <div class="card">
+      <h2>Unresolved Breaks <span class="badge badge-orphan-ext">{{.UnresolvedTotal}}</span></h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Type</th>
+            <th>Reference</th>
+            <th>Owner</th>
+            <th>Status</th>
+            <th>Opened</th>
+            <th>Age</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $i, $row := .Cases}}
+          <tr class="clickable" onclick="window.location='/runs/{{$row.RunID}}/breaks/{{$row.ID}}'">
+            <td><span class="badge {{$row.TypeBadge}}">{{$row.Type}}</span></td>
+            <td><span class="ref-text">{{$row.RefSummary}}</span></td>
+            <td class="owner-text">
+              {{if ne $row.Owner "Unassigned"}}
+                {{$row.Owner}}
+              {{else}}
+                <span class="unassigned">Unassigned</span>
+              {{end}}
+            </td>
+            <td><span class="badge {{$row.StatusBadge}}">{{$row.Status}}</span></td>
+            <td class="meta-text">{{$row.CreatedAt}}</td>
+            <td class="meta-text">{{$row.Age}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    {{/* Explicit zero-break empty state */}}
+    <div class="card">
+      {{if .HasAnyBreaks}}
+      <div class="zero-break">
+        <div class="zero-break-icon">&#10004;</div>
+        <h3>All breaks resolved</h3>
+        <p>All {{.SnapshotTotal}} break(s) from this run have been resolved or closed.</p>
+      </div>
+      {{else}}
+      <div class="zero-break">
+        <div class="zero-break-icon">&#10004;</div>
+        <h3>No breaks found</h3>
+        <p>This run completed with no residual breaks. All records were fully matched.</p>
+      </div>
+      {{end}}
+    </div>
+    {{end}}
+
+    <div class="nav">
+      <a href="/">&larr; Back to Dashboard</a>
+      &middot;
+      {{if .Run}}<a href="/runs/{{.Run.ID}}">Back to Run Detail</a>{{end}}
+    </div>
+  </div>
+</body>
+</html>

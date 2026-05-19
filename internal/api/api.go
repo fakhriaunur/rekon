@@ -22,15 +22,16 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-// Handler serves the browser-visible intake and run result flows.
+// Handler serves the browser-visible intake, run result, and break workflow flows.
 type Handler struct {
-	intakeSvc *app.IntakeService
-	runSvc    *app.RunService
-	tmpl      *template.Template
+	intakeSvc   *app.IntakeService
+	runSvc      *app.RunService
+	investigate *app.AppInvestigationService
+	tmpl        *template.Template
 }
 
-// NewHandler creates a handler wired to intake and run services.
-func NewHandler(intakeSvc *app.IntakeService, runSvc *app.RunService) (*Handler, error) {
+// NewHandler creates a handler wired to intake, run, and investigation services.
+func NewHandler(intakeSvc *app.IntakeService, runSvc *app.RunService, investigationSvc *app.AppInvestigationService) (*Handler, error) {
 	funcMap := template.FuncMap{
 		"dict": func(values ...interface{}) map[string]interface{} {
 			m := make(map[string]interface{})
@@ -56,15 +57,20 @@ func NewHandler(intakeSvc *app.IntakeService, runSvc *app.RunService) (*Handler,
 		"add": func(a, b int) int {
 			return a + b
 		},
+		"seq": func(s string, count int) []string {
+			// For generating option lists in templates.
+			return make([]string, count)
+		},
 	}
 	tmpl, err := template.New("").Funcs(funcMap).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
 	return &Handler{
-		intakeSvc: intakeSvc,
-		runSvc:    runSvc,
-		tmpl:      tmpl,
+		intakeSvc:   intakeSvc,
+		runSvc:      runSvc,
+		investigate: investigationSvc,
+		tmpl:        tmpl,
 	}, nil
 }
 
@@ -324,6 +330,16 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Materialize break cases from residual seeds.
+	if len(run.Snapshot.Outcome.BreakSeeds) > 0 && h.investigate != nil {
+		_, matErr := h.investigate.MaterializeBreaks(run.ID, run.Snapshot.Outcome.BreakSeeds)
+		if matErr != nil {
+			// Non-fatal: log but still navigate to run detail.
+			// The break queue will simply show no entries.
+			fmt.Printf("materialize breaks: %v\n", matErr)
+		}
+	}
+
 	// Navigate to run detail via HX-Redirect.
 	w.Header().Set("HX-Redirect", "/runs/"+run.ID)
 	w.WriteHeader(http.StatusOK)
@@ -361,21 +377,36 @@ func (h *Handler) RunDetail(w http.ResponseWriter, r *http.Request) {
 
 	hasBreaks := len(outcome.BreakSeeds) > 0
 
+	// Get unresolved break count from investigation service.
+	unresolvedCount := 0
+	unresolvedLabel := ""
+	if h.investigate != nil {
+		cases, _ := h.investigate.ListUnresolvedCasesByRun(runID)
+		unresolvedCount = len(cases)
+		if hasBreaks && unresolvedCount == 0 {
+			unresolvedLabel = "All breaks resolved"
+		} else if unresolvedCount > 0 {
+			unresolvedLabel = fmt.Sprintf("%d unresolved", unresolvedCount)
+		}
+	}
+
 	// Format matched/unmatched amounts.
 	matchedDisplay := run.Snapshot.Outcome.MatchedAmount.String()
 	unmatchedDisplay := run.Snapshot.Outcome.UnmatchedAmount.String()
 
 	data := map[string]interface{}{
-		"Run":            run,
-		"Outcome":        outcome,
-		"MatchRows":      matchRows,
-		"BreakRows":      breakRows,
-		"HasBreaks":      hasBreaks,
-		"BreakTypeCounts": breakTypeCounts,
-		"MatchRate":      outcome.MatchRate(),
-		"MatchRatePct":   fmt.Sprintf("%.1f%%", outcome.MatchRate()*100),
-		"MatchedDisplay": matchedDisplay,
+		"Run":              run,
+		"Outcome":          outcome,
+		"MatchRows":        matchRows,
+		"BreakRows":        breakRows,
+		"HasBreaks":        hasBreaks,
+		"BreakTypeCounts":  breakTypeCounts,
+		"MatchRate":        outcome.MatchRate(),
+		"MatchRatePct":     fmt.Sprintf("%.1f%%", outcome.MatchRate()*100),
+		"MatchedDisplay":   matchedDisplay,
 		"UnmatchedDisplay": unmatchedDisplay,
+		"UnresolvedCount":  unresolvedCount,
+		"UnresolvedLabel":  unresolvedLabel,
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -390,6 +421,258 @@ func (h *Handler) RemoveSessionRunError(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte{})
+}
+
+// ---------------------------------------------------------------------------
+// Break Workflow Handlers
+// ---------------------------------------------------------------------------
+
+// BreakQueue renders the break investigation queue for a run.
+// Shows only currently unresolved cases.
+func (h *Handler) BreakQueue(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
+	if runID == "" {
+		http.Error(w, "run ID required", http.StatusBadRequest)
+		return
+	}
+
+	run, err := h.runSvc.GetRun(runID)
+	if err != nil {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
+
+	// Get unresolved cases (open or under_review).
+	cases, _ := h.investigate.ListUnresolvedCasesByRun(runID)
+	caseRows := app.ToCaseRows(cases)
+
+	// Get snapshot total for comparison.
+	snapshotTotal := len(run.Snapshot.Outcome.BreakSeeds)
+
+	unresolvedTotal := len(cases)
+	hasUnresolved := unresolvedTotal > 0
+	hasAnyBreaks := snapshotTotal > 0
+
+	data := map[string]interface{}{
+		"Run":             run,
+		"Cases":           caseRows,
+		"UnresolvedTotal": unresolvedTotal,
+		"SnapshotTotal":   snapshotTotal,
+		"HasUnresolved":   hasUnresolved,
+		"HasAnyBreaks":    hasAnyBreaks,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "break_queue.html", data)
+}
+
+// BreakDetail renders the detail page for a single break case.
+// Shows type-specific context, comments, and action controls.
+func (h *Handler) BreakDetail(w http.ResponseWriter, r *http.Request) {
+	breakID := chi.URLParam(r, "breakId")
+	if breakID == "" {
+		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	runID := chi.URLParam(r, "id")
+
+	bc, err := h.investigate.GetCase(breakID)
+	if err != nil {
+		http.Error(w, "break case not found", http.StatusNotFound)
+		return
+	}
+
+	// Verify the case belongs to the run in the URL.
+	if runID != "" && bc.RunID != runID {
+		http.Error(w, "break case does not belong to this run", http.StatusBadRequest)
+		return
+	}
+
+	run, _ := h.runSvc.GetRun(bc.RunID)
+
+	// Get comments.
+	comments, _ := h.investigate.GetComments(breakID)
+
+	// Valid status transitions.
+	transitions := app.StatusTransitions(bc.Status)
+
+	// Build type-specific context.
+	var typeSpecificContext string
+	var extAmt, intAmt, diffAmt string
+	switch bc.Type {
+	case "orphan external":
+		typeSpecificContext = "External record with no matching internal side"
+		extAmt = bc.ExternalAmt
+	case "orphan internal":
+		typeSpecificContext = "Internal record with no matching external side"
+		intAmt = bc.InternalAmt
+	case "amount mismatch":
+		typeSpecificContext = "Both sides present but amounts differ"
+		extAmt = bc.ExternalAmt
+		intAmt = bc.InternalAmt
+		// Compute diff.
+		if bc.ExternalAmt != "" && bc.InternalAmt != "" {
+			diffAmt = "See break details"
+		}
+	}
+
+	data := map[string]interface{}{
+		"Case":                bc,
+		"Run":                 run,
+		"Comments":            comments,
+		"Transitions":         transitions,
+		"TypeSpecificContext": typeSpecificContext,
+		"ExtAmt":              extAmt,
+		"IntAmt":              intAmt,
+		"DiffAmt":             diffAmt,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "break_detail.html", data)
+}
+
+// BreakAssign posts an owner assignment (or reassignment).
+func (h *Handler) BreakAssign(w http.ResponseWriter, r *http.Request) {
+	breakID := chi.URLParam(r, "breakId")
+	if breakID == "" {
+		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, fmt.Sprintf("cannot parse form: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	owner := r.FormValue("owner")
+	if owner == "" {
+		// Return error fragment.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    "Owner name is required",
+			"Preserve": "assign",
+		})
+		return
+	}
+
+	updated, err := h.investigate.AssignOwner(breakID, owner)
+	if err != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    fmt.Sprintf("Assignment failed: %v", err),
+			"Preserve": "assign",
+		})
+		return
+	}
+
+	// Return updated owner partial.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "_break_owner.html", map[string]interface{}{
+		"Case":  updated,
+		"Owner": updated.Owner,
+	})
+}
+
+// BreakStatus posts a status transition.
+func (h *Handler) BreakStatus(w http.ResponseWriter, r *http.Request) {
+	breakID := chi.URLParam(r, "breakId")
+	if breakID == "" {
+		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, fmt.Sprintf("cannot parse form: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	statusStr := r.FormValue("status")
+	if statusStr == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    "Status is required",
+			"Preserve": "status",
+		})
+		return
+	}
+
+	updated, err := h.investigate.ChangeStatus(breakID, statusStr)
+	if err != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    fmt.Sprintf("Status change failed: %v", err),
+			"Preserve": "status",
+		})
+		return
+	}
+
+	// Return updated status and transitions partial.
+	transitions := app.StatusTransitions(updated.Status)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "_break_status_controls.html", map[string]interface{}{
+		"Case":        updated,
+		"Transitions": transitions,
+	})
+}
+
+// BreakComment posts a new comment to a break case.
+func (h *Handler) BreakComment(w http.ResponseWriter, r *http.Request) {
+	breakID := chi.URLParam(r, "breakId")
+	if breakID == "" {
+		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, fmt.Sprintf("cannot parse form: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	author := r.FormValue("author")
+	message := r.FormValue("message")
+	if author == "" || message == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    "Author and message are required",
+			"Preserve": "comment",
+		})
+		return
+	}
+
+	_, err := h.investigate.AddComment(breakID, author, message)
+	if err != nil {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
+			"Error":    fmt.Sprintf("Comment failed: %v", err),
+			"Preserve": "comment",
+		})
+		return
+	}
+
+	// Return updated comment list.
+	comments, _ := h.investigate.GetComments(breakID)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "_comment_list.html", map[string]interface{}{
+		"CaseID":   breakID,
+		"Comments": comments,
+	})
+}
+
+// BreakQueueCount returns a partial with the unresolved break count for the
+// run detail page nav.
+func (h *Handler) BreakQueueCount(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
+	if runID == "" {
+		http.Error(w, "run ID required", http.StatusBadRequest)
+		return
+	}
+
+	cases, _ := h.investigate.ListUnresolvedCasesByRun(runID)
+	count := len(cases)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(fmt.Sprintf(`<span id="unresolved-count">%d unresolved</span>`, count)))
 }
 
 // RegisterIntakeRoutes adds intake-related routes to the given router.
@@ -408,6 +691,15 @@ func (h *Handler) RegisterIntakeRoutes(r chi.Router) {
 // RegisterRunRoutes adds run detail routes to the given router.
 func (h *Handler) RegisterRunRoutes(r chi.Router) {
 	r.Get("/runs/{id}", h.RunDetail)
+}
+
+// RegisterBreakRoutes adds break workflow routes to the given router.
+func (h *Handler) RegisterBreakRoutes(r chi.Router) {
+	r.Get("/runs/{id}/breaks", h.BreakQueue)
+	r.Get("/runs/{id}/breaks/{breakId}", h.BreakDetail)
+	r.Post("/runs/{id}/breaks/{breakId}/assign", h.BreakAssign)
+	r.Post("/runs/{id}/breaks/{breakId}/status", h.BreakStatus)
+	r.Post("/runs/{id}/breaks/{breakId}/comment", h.BreakComment)
 }
 
 // Ensure imports are used.

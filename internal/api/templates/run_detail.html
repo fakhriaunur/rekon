@@ -286,6 +286,22 @@
       {{end}}
     </div>
 
+    {{/* Break investigation link — VAL-BREAK-001 */}}
+    <div class="card section">
+      <div class="section-header">
+        <h2>Break Investigation <span class="count-badge">{{len .BreakRows}}</span></h2>
+      </div>
+      {{if .HasBreaks}}
+        <p style="font-size:0.85rem;color:#555;margin-bottom:0.5rem;">
+          This run has {{len .BreakRows}} residual break(s). 
+          {{if .UnresolvedLabel}}<strong>{{.UnresolvedLabel}}</strong> in workflow.{{end}}
+        </p>
+        <p><a href="/runs/{{.Run.ID}}/breaks" class="btn btn-sm">Investigate Breaks &rarr;</a></p>
+      {{else}}
+        <p style="font-size:0.85rem;color:#555;">This run has no residual breaks.</p>
+      {{end}}
+    </div>
+
     <div class="nav">
       <a href="/">&larr; Back to Dashboard</a>
       &middot;

@@ -1,0 +1,18 @@
+{{/* Comment list fragment - shows all comments oldest first */}}
+<div id="comment-list">
+  {{if gt (len .Comments) 0}}
+    <div class="comment-list">
+      {{range $c := .Comments}}
+      <div class="comment">
+        <div class="comment-header">
+          <span class="comment-author">{{$c.Author}}</span>
+          <span class="comment-time">{{$c.CreatedAt.Format "2006-01-02 15:04 MST"}}</span>
+        </div>
+        <div class="comment-body">{{$c.Message}}</div>
+      </div>
+      {{end}}
+    </div>
+  {{else}}
+    <p class="empty-comments">No comments yet. Add the first comment above.</p>
+  {{end}}
+</div>

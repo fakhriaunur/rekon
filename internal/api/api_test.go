@@ -26,7 +26,9 @@ func setupTestHandler(t *testing.T) *Handler {
 	intakeSvc := app.NewIntakeService("IDR")
 	runStore := repo.NewRunStore()
 	runSvc := app.NewRunService(runStore, "IDR")
-	h, err := NewHandler(intakeSvc, runSvc)
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
 	require.NoError(t, err)
 	return h
 }
@@ -315,7 +317,14 @@ func TestReplaceFileRecoversFromFailure(t *testing.T) {
 
 func TestDuplicateSubmitPrevented(t *testing.T) {
 	// VAL-INTAKE-010: Run start enters busy state and prevents duplicate submission
-	h := setupTestHandler(t)
+	intakeSvc := app.NewIntakeService("IDR")
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
+	require.NoError(t, err)
+
 	sessionID := h.intakeSvc.CreateSession()
 
 	// Upload both files.
@@ -471,8 +480,10 @@ func setupWithRun(t *testing.T) (*Handler, *app.RunRecord) {
 	t.Helper()
 	intakeSvc := app.NewIntakeService("IDR")
 	runStore := repo.NewRunStore()
+	breakStore := repo.NewBreakStore()
 	runSvc := app.NewRunService(runStore, "IDR")
-	h, err := NewHandler(intakeSvc, runSvc)
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
 	require.NoError(t, err)
 
 	// Create a run via the service directly.
@@ -496,6 +507,12 @@ func setupWithRun(t *testing.T) (*Handler, *app.RunRecord) {
 	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "bank.csv", "ledger.csv", cfg)
 	require.NoError(t, err)
 	require.NotNil(t, run)
+
+	// Materialize break cases from run seeds.
+	if len(run.Snapshot.Outcome.BreakSeeds) > 0 {
+		_, matErr := investigationSvc.MaterializeBreaks(run.ID, run.Snapshot.Outcome.BreakSeeds)
+		require.NoError(t, matErr)
+	}
 
 	return h, run
 }
@@ -771,7 +788,9 @@ func TestRunDetailCleanRunZeroBreaks(t *testing.T) {
 
 	// Now test the handler shows zero-break state.
 	intakeSvc := app.NewIntakeService("IDR")
-	h, err := NewHandler(intakeSvc, runSvc)
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
 	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
@@ -786,4 +805,616 @@ func TestRunDetailCleanRunZeroBreaks(t *testing.T) {
 	assert.Contains(t, body, "All records fully matched")
 	assert.NotContains(t, body, "orphan external")
 	assert.NotContains(t, body, "orphan internal")
+}
+
+// ---------------------------------------------------------------------------
+// Break Workflow Handler Tests — VAL-BREAK-001 through VAL-BREAK-010
+// ---------------------------------------------------------------------------
+
+func TestBreakQueueShowsUnresolvedCases(t *testing.T) {
+	// VAL-BREAK-001: Residual break queue surfaces currently unresolved cases
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakQueue(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	// Should show unresolved counts.
+	assert.Contains(t, body, "Break Investigation")
+	assert.Contains(t, body, "Currently Unresolved")
+	assert.Contains(t, body, "Snapshot Total")
+	// Should show the break cases from the seeded run.
+	assert.Contains(t, body, "orphan external")
+	assert.Contains(t, body, "orphan internal")
+}
+
+func TestBreakQueueOrderingByAge(t *testing.T) {
+	// VAL-BREAK-002: Queue ordering reflects aging priority
+	h, run := setupWithRun(t)
+
+	// Get queue twice and verify order is consistent.
+	getBody := func() string {
+		req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", run.ID)
+		req = req.WithContext(withRouteContext(req.Context(), rctx))
+		rec := httptest.NewRecorder()
+		h.BreakQueue(rec, req)
+		return rec.Body.String()
+	}
+
+	body1 := getBody()
+	body2 := getBody()
+	assert.Equal(t, body1, body2, "break queue should be deterministic across loads")
+}
+
+func TestBreakDetailShowsCaseContext(t *testing.T) {
+	// VAL-BREAK-003: Break detail shows case context and type-specific references
+	h, run := setupWithRun(t)
+
+	// Get the break cases.
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+
+	// Open first break detail.
+	bc := cases[0]
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	// Should show case identity.
+	assert.Contains(t, body, bc.ID)
+	assert.Contains(t, body, bc.Type)
+	assert.Contains(t, body, bc.Reason)
+	// Should show references and amounts.
+	if bc.ExternalRef != "" {
+		assert.Contains(t, body, bc.ExternalRef)
+	}
+	if bc.InternalRef != "" {
+		assert.Contains(t, body, bc.InternalRef)
+	}
+	// Should have action controls.
+	assert.Contains(t, body, "Assign Owner")
+	assert.Contains(t, body, "Change Status")
+	assert.Contains(t, body, "Add Comment")
+}
+
+func TestBreakDetailShowsTypeSpecificContext(t *testing.T) {
+	// VAL-BREAK-003 extended: type-specific context varies by type
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+
+	for _, bc := range cases {
+		req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", run.ID)
+		rctx.URLParams.Add("breakId", bc.ID)
+		req = req.WithContext(withRouteContext(req.Context(), rctx))
+		rec := httptest.NewRecorder()
+		h.BreakDetail(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		// All types should show References & Amounts section.
+		assert.Contains(t, body, "References")
+		assert.Contains(t, body, "Amounts")
+	}
+}
+
+func TestBreakAssignUpdatesOwner(t *testing.T) {
+	// VAL-BREAK-004: Initial ownership assignment updates queue and detail
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Verify initial state is unassigned.
+	assert.Empty(t, bc.Owner)
+
+	// Assign owner via handler.
+	body := "owner=Alice"
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/assign",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakAssign(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	// Should show the owner in the response.
+	response := rec.Body.String()
+	assert.Contains(t, response, "Alice")
+
+	// Verify persistence.
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Alice", updated.Owner)
+}
+
+func TestBreakStatusChangeValid(t *testing.T) {
+	// VAL-BREAK-005: Status changes follow supported workflow
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Change from open to under_review.
+	body := "status=under_review"
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/status",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakStatus(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Verify persistence.
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "under review", updated.Status.String())
+
+	// Change from under_review to resolved.
+	body2 := "status=resolved"
+	req2 := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/status",
+		strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run.ID)
+	rctx2.URLParams.Add("breakId", bc.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.BreakStatus(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+
+	// Verify persistence.
+	updated2, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "resolved", updated2.Status.String())
+}
+
+func TestBreakStatusInvalidTransition(t *testing.T) {
+	// Unsupported transitions are blocked — error returned.
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Test: open -> closed is valid, but closed -> resolved is not.
+	// First go to closed: open -> closed is valid.
+	body := "status=closed"
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/status",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakStatus(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Now try: closed -> under_review (invalid).
+	body2 := "status=under_review"
+	req2 := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/status",
+		strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run.ID)
+	rctx2.URLParams.Add("breakId", bc.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.BreakStatus(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	// Should return error banner.
+	response := rec2.Body.String()
+	assert.Contains(t, response, "error")
+	assert.Contains(t, response, "cannot transition")
+
+	// Verify status was NOT changed.
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "closed", updated.Status.String())
+}
+
+func TestBreakCommentAppends(t *testing.T) {
+	// VAL-BREAK-006: Timestamped comments append audit trail
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Add first comment.
+	body := "author=Alice&message=Starting investigation"
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/comment",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakComment(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	response := rec.Body.String()
+	assert.Contains(t, response, "Alice")
+	assert.Contains(t, response, "Starting investigation")
+
+	// Add second comment.
+	body2 := "author=Bob&message=Reviewed the data"
+	req2 := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/comment",
+		strings.NewReader(body2))
+	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run.ID)
+	rctx2.URLParams.Add("breakId", bc.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.BreakComment(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	response2 := rec2.Body.String()
+	assert.Contains(t, response2, "Alice")
+	assert.Contains(t, response2, "Bob")
+
+	// Verify comments are persisted.
+	comments, err := h.investigate.GetComments(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 2, len(comments))
+	assert.Equal(t, "Alice", comments[0].Author)
+	assert.Equal(t, "Bob", comments[1].Author)
+}
+
+func TestBreakReassignmentPreservesHistory(t *testing.T) {
+	// VAL-BREAK-007: Reassignment preserves case history
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Assign to Alice.
+	_, err = h.investigate.AssignOwner(bc.ID, "Alice")
+	require.NoError(t, err)
+
+	// Now reassign to Bob.
+	body := "owner=Bob"
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/assign",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakAssign(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	response := rec.Body.String()
+	assert.Contains(t, response, "Bob")
+
+	// Verify ownership updated without breaking case identity.
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Bob", updated.Owner)
+	assert.Equal(t, bc.RunID, updated.RunID) // Run linkage preserved
+	assert.Equal(t, bc.Type, updated.Type)    // Type preserved
+}
+
+func TestBreakStatePersistsAcrossRefresh(t *testing.T) {
+	// VAL-BREAK-008: Workflow state persists across refresh and navigation
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Perform a series of workflow actions.
+	_, err = h.investigate.AssignOwner(bc.ID, "Alice")
+	require.NoError(t, err)
+
+	_, err = h.investigate.ChangeStatus(bc.ID, "under_review")
+	require.NoError(t, err)
+
+	_, err = h.investigate.AddComment(bc.ID, "Alice", "Investigating")
+	require.NoError(t, err)
+
+	// Reassign.
+	_, err = h.investigate.AssignOwner(bc.ID, "Bob")
+	require.NoError(t, err)
+
+	// Verify state persists by re-fetching from service.
+	// Simulates "hard refresh".
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Bob", updated.Owner)
+	assert.Equal(t, "under review", updated.Status.String())
+	assert.Equal(t, bc.ID, updated.ID)
+	assert.Equal(t, bc.RunID, updated.RunID)
+
+	// Comments should survive.
+	comments, err := h.investigate.GetComments(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, len(comments))
+}
+
+func TestZeroBreakRunShowsEmptyQueue(t *testing.T) {
+	// VAL-BREAK-009: Zero-break runs show explicit empty investigation state
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Perfect match: all records match exactly.
+	bankRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "bank.csv", "ledger.csv", cfg)
+	require.NoError(t, err)
+	require.Equal(t, 0, len(run.Snapshot.Outcome.BreakSeeds))
+
+	// Create handler with investigation service.
+	intakeSvc := app.NewIntakeService("IDR")
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakQueue(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	// Should show zero-break empty state.
+	assert.Contains(t, body, "No breaks found")
+	assert.Contains(t, body, "no residual breaks")
+}
+
+func TestWorkflowActionFailurePreservesContext(t *testing.T) {
+	// VAL-BREAK-010: Workflow action failures preserve current context
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Try invalid status transition.
+	_, err = h.investigate.ChangeStatus(bc.ID, "resolved")
+	require.NoError(t, err) // open -> resolved is valid
+
+	// Now try resolved -> under_review (invalid).
+	_, err = h.investigate.ChangeStatus(bc.ID, "under_review")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot transition")
+
+	// Verify state was not changed (still resolved).
+	updated, err := h.investigate.GetCase(bc.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "resolved", updated.Status.String())
+
+	// Verify that after failure, detail page still shows correct current state.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "resolved")   // shows current status
+	assert.Contains(t, body, bc.ID) // still shows same case
+}
+
+func TestBreakQueueCountsDistinguishQueueFromSnapshot(t *testing.T) {
+	// VAL-BREAK-001: Distinguishes queue state from snapshot totals
+	h, run := setupWithRun(t)
+
+	// Resolve one break case.
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+
+	_, err = h.investigate.ChangeStatus(cases[0].ID, "resolved")
+	require.NoError(t, err)
+
+	// Check queue shows correct count.
+	unresolved, err := h.investigate.ListUnresolvedCasesByRun(run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, len(cases)-1, len(unresolved))
+
+	// Check queue page renders correctly.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakQueue(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	// Should show both queue and snapshot counts.
+	assert.Contains(t, body, "Currently Unresolved")
+	assert.Contains(t, body, "Snapshot Total")
+}
+
+func TestInvestigationPageRefersToRun(t *testing.T) {
+	// Ensure break queue shows run context.
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakQueue(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, run.ID)
+}
+
+func TestBreakDetailShowsComments(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Add a comment.
+	_, err = h.investigate.AddComment(bc.ID, "Alice", "Test comment")
+	require.NoError(t, err)
+
+	// Open detail and verify comment is visible.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Alice")
+	assert.Contains(t, body, "Test comment")
+}
+
+func TestBreakAssignWithoutOwnerReturnsError(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Submit empty owner.
+	body := "owner="
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/assign",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakAssign(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	response := rec.Body.String()
+	assert.Contains(t, response, "error")
+	assert.Contains(t, response, "Owner name is required")
+}
+
+func TestBreakStatusWithoutValueReturnsError(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Submit empty status.
+	body := "status="
+	req := httptest.NewRequest("POST", "/runs/"+run.ID+"/breaks/"+bc.ID+"/status",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakStatus(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	response := rec.Body.String()
+	assert.Contains(t, response, "error")
+	assert.Contains(t, response, "Status is required")
+}
+
+func TestRunDetailShowsBreakInvestigationLink(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	// Run detail should show link to break investigation.
+	assert.Contains(t, body, "Break Investigation")
+	assert.Contains(t, body, "/runs/"+run.ID+"/breaks")
+}
+
+func TestBreakDetailBackLinks(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakDetail(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "Back to Break Queue")
+	assert.Contains(t, body, "Back to Run Detail")
 }

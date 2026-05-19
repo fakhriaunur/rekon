@@ -28,8 +28,10 @@ func main() {
 	intakeSvc := app.NewIntakeService("IDR")
 	runStore := repo.NewRunStore()
 	runSvc := app.NewRunService(runStore, "IDR")
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
 
-	handler, err := api.NewHandler(intakeSvc, runSvc)
+	handler, err := api.NewHandler(intakeSvc, runSvc, investigationSvc)
 	if err != nil {
 		log.Fatalf("cannot create handler: %v", err)
 	}
@@ -66,6 +68,8 @@ func main() {
 	handler.RegisterIntakeRoutes(r)
 	// Run detail routes.
 	handler.RegisterRunRoutes(r)
+	// Break investigation routes.
+	handler.RegisterBreakRoutes(r)
 
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("rekon starting on %s (Go %s)", addr, runtime.Version())
