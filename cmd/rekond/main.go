@@ -58,10 +58,21 @@ func main() {
 
 	// Home page — landing point / dashboard.
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+		runs := runSvc.ListRuns()
+		summary := app.RunSummary{}
+		hasRuns := len(runs) > 0
+		if hasRuns {
+			summary = app.ToRunSummary(runs[0])
+		}
+		data := map[string]interface{}{
+			"HasRuns":    hasRuns,
+			"RunCount":   len(runs),
+			"LatestRun":  summary,
+		}
 		tmpl := template.Must(template.New("home").Parse(homeTemplate))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_ = tmpl.Execute(w, nil)
+		_ = tmpl.Execute(w, data)
 	})
 
 	// Intake flow routes.
@@ -70,6 +81,10 @@ func main() {
 	handler.RegisterRunRoutes(r)
 	// Break investigation routes.
 	handler.RegisterBreakRoutes(r)
+	// Run history routes.
+	handler.RegisterHistoryRoutes(r)
+	// Report download routes.
+	handler.RegisterReportRoutes(r)
 
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("rekon starting on %s (Go %s)", addr, runtime.Version())
@@ -121,6 +136,18 @@ const homeTemplate = `<!doctype html>
     .nav-list li { margin-bottom: 0.5rem; }
     .nav-list a { display: block; padding: 0.75rem 1rem; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; color: #0066cc; text-decoration: none; font-size: 0.9rem; }
     .nav-list a:hover { background: #e9ecef; }
+
+    /* KPI chips */
+    .kpi-row { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 0.5rem; }
+    .kpi { text-align: center; background: #f8f9fa; padding: 0.75rem 1.25rem; border-radius: 8px; min-width: 120px; flex: 1; }
+    .kpi-value { display: block; font-size: 1.25rem; font-weight: 700; }
+    .kpi-label { display: block; font-size: 0.75rem; color: #888; text-transform: uppercase; letter-spacing: 0.5px; margin-top: 0.25rem; }
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .badge-completed { background: #d4edda; color: #155724; }
+
+    .latest-run { margin-top: 0.5rem; padding: 0.75rem; background: #f0f7ff; border: 1px solid #cce5ff; border-radius: 6px; font-size: 0.85rem; }
+    .latest-run a { color: #0066cc; font-weight: 600; text-decoration: none; }
+    .latest-run a:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -130,11 +157,22 @@ const homeTemplate = `<!doctype html>
 
     <div class="card">
       <h2>Dashboard</h2>
-      <p>No reconciliation runs yet. Create your first run to get started.</p>
+      {{if .HasRuns}}
+        <p>{{.RunCount}} reconciliation run(s) completed.</p>
+        <div class="latest-run">
+          <strong>Latest Run:</strong>
+          <a href="/runs/{{.LatestRun.ID}}">{{.LatestRun.ID}}</a>
+          &mdash; {{.LatestRun.CompletedAt}}
+          &middot; Match rate: {{.LatestRun.MatchRatePct}}
+        </div>
+      {{else}}
+        <p>No reconciliation runs yet. Create your first run to get started.</p>
+      {{end}}
     </div>
 
     <ul class="nav-list">
       <li><a href="/intake">+ New Reconciliation Run</a></li>
+      <li><a href="/history">Run History</a></li>
     </ul>
 
     <div class="card" style="margin-top:1rem;">

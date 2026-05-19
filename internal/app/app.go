@@ -252,6 +252,7 @@ type RunService struct {
 type RunStoreInterface interface {
 	SaveRun(run *repo.RunRecord)
 	GetRun(id string) (*repo.RunRecord, bool)
+	ListRuns() []*repo.RunRecord
 }
 
 // NewRunService creates a run service backed by the given store.
@@ -319,6 +320,28 @@ func (s *RunService) GetRun(id string) (*RunRecord, error) {
 		return nil, fmt.Errorf("run %s not found", id)
 	}
 	return s.recordFromRepo(repoRecord), nil
+}
+
+// ListRuns returns all completed runs sorted newest first.
+func (s *RunService) ListRuns() []*RunRecord {
+	repoRecords := s.store.ListRuns()
+	result := make([]*RunRecord, 0, len(repoRecords))
+	for _, r := range repoRecords {
+		result = append(result, s.recordFromRepo(r))
+	}
+	return result
+}
+
+// RunSummary is a compact display record for the run history list.
+type RunSummary struct {
+	ID           string
+	Status       string
+	CompletedAt  string
+	BankFilename string
+	LedgerFilename string
+	MatchRatePct string
+	MatchedPairs int
+	BreakCount   int
 }
 
 // recordFromRepo converts a repo.RunRecord to an app-level RunRecord.
@@ -461,6 +484,11 @@ func (s *AppInvestigationService) GetCase(id string) (*investigation.Case, error
 	return s.svc.GetCase(id)
 }
 
+// GetCaseBySeed retrieves a break case by run ID and seed ID.
+func (s *AppInvestigationService) GetCaseBySeed(runID, seedID string) (*investigation.Case, error) {
+	return s.svc.GetCaseBySeed(runID, seedID)
+}
+
 // ListUnresolvedCasesByRun returns unresolved cases for a run, oldest first.
 func (s *AppInvestigationService) ListUnresolvedCasesByRun(runID string) ([]investigation.Case, error) {
 	return s.svc.ListUnresolvedCasesByRun(runID)
@@ -580,6 +608,21 @@ func StatusTransitions(current investigation.Status) []string {
 		labels[i] = t.String()
 	}
 	return labels
+}
+
+// ToRunSummary converts a RunRecord to a compact RunSummary for history list.
+func ToRunSummary(r *RunRecord) RunSummary {
+	bs := len(r.Snapshot.Outcome.BreakSeeds)
+	return RunSummary{
+		ID:             r.ID,
+		Status:         r.Status,
+		CompletedAt:    r.CompletedAt.Format("2006-01-02 15:04"),
+		BankFilename:   r.BankFilename,
+		LedgerFilename: r.LedgerFilename,
+		MatchRatePct:   fmt.Sprintf("%.1f%%", r.Snapshot.Outcome.MatchRate()*100),
+		MatchedPairs:   len(r.Snapshot.Outcome.Matches),
+		BreakCount:     bs,
+	}
 }
 
 // Ensure imports are used.

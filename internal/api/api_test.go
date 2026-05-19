@@ -1466,3 +1466,627 @@ func TestBreakDetailBackLinks(t *testing.T) {
 	assert.Contains(t, body, "Back to Break Queue")
 	assert.Contains(t, body, "Back to Run Detail")
 }
+
+// ---------------------------------------------------------------------------
+// Run History Tests — VAL-REPORT-001, VAL-REPORT-002, VAL-REPORT-008
+// ---------------------------------------------------------------------------
+
+func TestHistoryPageEmptyState(t *testing.T) {
+	// VAL-REPORT-008: Empty history state is explicit before any completed runs exist
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/history", nil)
+	rec := httptest.NewRecorder()
+	h.HistoryPage(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "No completed runs yet")
+	assert.Contains(t, body, "Create your first reconciliation run")
+	// Empty history should not list any run entries (no /runs/ links).
+	assert.NotContains(t, body, `href="/runs/`)
+	// Should show empty state message.
+	assert.Contains(t, body, "No completed runs yet")
+}
+
+func TestHistoryPageListsRunsNewestFirst(t *testing.T) {
+	// VAL-REPORT-001: Run history lists completed runs as stable historical entries, newest first
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	bankRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run1, err := h.runSvc.CreateRun(bankRecs, ledgerRecs, "bank1.csv", "ledger1.csv", cfg)
+	require.NoError(t, err)
+
+	time.Sleep(10 * time.Millisecond)
+
+	run2, err := h.runSvc.CreateRun(bankRecs, ledgerRecs, "bank2.csv", "ledger2.csv", cfg)
+	require.NoError(t, err)
+
+	// History page should show both runs, newest first.
+	req := httptest.NewRequest("GET", "/history", nil)
+	rec := httptest.NewRecorder()
+	h.HistoryPage(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, run1.ID)
+	assert.Contains(t, body, run2.ID)
+	assert.Contains(t, body, "bank1.csv")
+	assert.Contains(t, body, "bank2.csv")
+
+	// Check ordering: run2 should appear before run1 (newest first).
+	pos2 := strings.Index(body, run2.ID)
+	pos1 := strings.Index(body, run1.ID)
+	assert.Less(t, pos2, pos1, "newer run should appear before older run in history")
+}
+
+func TestHistoryPageDoesNotExcludeOlderRuns(t *testing.T) {
+	// VAL-REPORT-001: Adding later runs does not remove or overwrite earlier entries
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	bankRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run1, err := h.runSvc.CreateRun(bankRecs, ledgerRecs, "bank1.csv", "ledger1.csv", cfg)
+	require.NoError(t, err)
+
+	h.runSvc.CreateRun(bankRecs, ledgerRecs, "bank2.csv", "ledger2.csv", cfg)
+
+	// First run should still be in history.
+	req := httptest.NewRequest("GET", "/history", nil)
+	rec := httptest.NewRecorder()
+	h.HistoryPage(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, run1.ID)
+	assert.Contains(t, body, "bank1.csv")
+}
+
+// ---------------------------------------------------------------------------
+// Historical Run Selection Tests — VAL-REPORT-002
+// ---------------------------------------------------------------------------
+
+func TestSelectPriorRunLoadsItsSnapshot(t *testing.T) {
+	// VAL-REPORT-002: Selecting prior run loads that run's own snapshot
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Create run1 with specific data.
+	bankRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("50000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("50000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+	run1, err := h.runSvc.CreateRun(bankRecs1, ledgerRecs1, "b1.csv", "l1.csv", cfg)
+	require.NoError(t, err)
+
+	time.Sleep(10 * time.Millisecond)
+
+	// Create run2 with different data.
+	bankRecs2 := []recon.Record{
+		{Reference: "X-001", Amount: testAmt("99999", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs2 := []recon.Record{
+		{Reference: "Y-001", Amount: testAmt("88888", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceInternal},
+	}
+	run2, err := h.runSvc.CreateRun(bankRecs2, ledgerRecs2, "b2.csv", "l2.csv", cfg)
+	require.NoError(t, err)
+
+	// Load run1's detail — should show run1 data, not run2.
+	req1 := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx1 := chi.NewRouteContext()
+	rctx1.URLParams.Add("id", run1.ID)
+	req1 = req1.WithContext(withRouteContext(req1.Context(), rctx1))
+	rec1 := httptest.NewRecorder()
+	h.RunDetail(rec1, req1)
+
+	assert.Equal(t, http.StatusOK, rec1.Code)
+	body1 := rec1.Body.String()
+	assert.Contains(t, body1, run1.ID)
+	assert.Contains(t, body1, "b1.csv")
+	assert.Contains(t, body1, "l1.csv")
+	assert.NotContains(t, body1, run2.ID)
+	assert.NotContains(t, body1, "b2.csv")
+
+	// Load run2's detail.
+	req2 := httptest.NewRequest("GET", "/runs/"+run2.ID, nil)
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run2.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.RunDetail(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body2 := rec2.Body.String()
+	assert.Contains(t, body2, run2.ID)
+	assert.Contains(t, body2, "b2.csv")
+	assert.NotContains(t, body2, run1.ID)
+}
+
+func TestHistoricalRunPinnedThroughRefresh(t *testing.T) {
+	// VAL-REPORT-002 extended: Browser state and refresh stay pinned to selected run id
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	bankRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run1, _ := h.runSvc.CreateRun(bankRecs, ledgerRecs, "b1.csv", "l1.csv", cfg)
+	time.Sleep(5 * time.Millisecond)
+	h.runSvc.CreateRun(bankRecs, ledgerRecs, "b2.csv", "l2.csv", cfg)
+
+	getBody := func(id string) string {
+		req := httptest.NewRequest("GET", "/runs/"+id, nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", id)
+		req = req.WithContext(withRouteContext(req.Context(), rctx))
+		rec := httptest.NewRecorder()
+		h.RunDetail(rec, req)
+		return rec.Body.String()
+	}
+
+	body1a := getBody(run1.ID)
+	body1b := getBody(run1.ID)
+
+	assert.Contains(t, body1a, run1.ID)
+	assert.Contains(t, body1b, run1.ID)
+	assert.Contains(t, body1a, "b1.csv")
+	assert.Contains(t, body1b, "b1.csv")
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot Immutability Tests — VAL-MATCH-010, VAL-REPORT-003
+// ---------------------------------------------------------------------------
+
+func TestHistoricalRunImmutableAfterNewerRun(t *testing.T) {
+	// VAL-MATCH-010: Historical runs remain immutable after newer runs
+	// VAL-REPORT-003: Historical snapshots stay immutable after later activity
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Run 1: one exact match.
+	bankRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+	run1, err := h.runSvc.CreateRun(bankRecs1, ledgerRecs1, "b1.csv", "l1.csv", cfg)
+	require.NoError(t, err)
+
+	run1Before, err := h.runSvc.GetRun(run1.ID)
+	require.NoError(t, err)
+
+	time.Sleep(5 * time.Millisecond)
+
+	// Run 2: different data.
+	bankRecs2 := []recon.Record{
+		{Reference: "INV-002", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs2 := []recon.Record{
+		{Reference: "INV-002", Amount: testAmt("99999", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceInternal},
+	}
+	h.runSvc.CreateRun(bankRecs2, ledgerRecs2, "b2.csv", "l2.csv", cfg)
+
+	// Run1 should be unchanged.
+	run1After, err := h.runSvc.GetRun(run1.ID)
+	require.NoError(t, err)
+
+	assert.Equal(t, run1Before.Snapshot.Outcome.MatchRate(), run1After.Snapshot.Outcome.MatchRate(),
+		"match rate should be unchanged after newer run")
+	assert.Equal(t, len(run1Before.Snapshot.Outcome.Matches), len(run1After.Snapshot.Outcome.Matches),
+		"matched pairs count should be unchanged")
+	assert.Equal(t, len(run1Before.Snapshot.Outcome.BreakSeeds), len(run1After.Snapshot.Outcome.BreakSeeds),
+		"break count should be unchanged")
+	assert.Equal(t, run1Before.InputFingerprint, run1After.InputFingerprint,
+		"input fingerprint should be unchanged")
+	assert.Equal(t, run1Before.RuleFingerprint, run1After.RuleFingerprint,
+		"rule fingerprint should be unchanged")
+
+	// Load run1 detail via handler — should show original snapshot values.
+	req := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run1.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, run1.ID)
+	assert.Contains(t, body, "b1.csv")
+	assert.NotContains(t, body, "b2.csv", "run1 detail should not contain run2 data")
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint Tests — VAL-REPORT-004
+// ---------------------------------------------------------------------------
+
+func TestRunDetailExposesFingerprints(t *testing.T) {
+	// VAL-REPORT-004: Run detail exposes input and rule fingerprints
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "Input Fingerprint")
+	assert.Contains(t, body, "Rule Fingerprint")
+	assert.Contains(t, body, run.InputFingerprint)
+	assert.Contains(t, body, run.RuleFingerprint)
+	assert.Greater(t, len(run.InputFingerprint), 0)
+	assert.Greater(t, len(run.RuleFingerprint), 0)
+}
+
+func TestFingerprintsStableAcrossReload(t *testing.T) {
+	// Fingerprint values remain stable across reload
+	h, run := setupWithRun(t)
+
+	getBody := func() string {
+		req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", run.ID)
+		req = req.WithContext(withRouteContext(req.Context(), rctx))
+		rec := httptest.NewRecorder()
+		h.RunDetail(rec, req)
+		return rec.Body.String()
+	}
+
+	body1 := getBody()
+	body2 := getBody()
+
+	assert.Contains(t, body1, run.InputFingerprint)
+	assert.Contains(t, body2, run.InputFingerprint)
+}
+
+func TestFingerprintsDifferentForDifferentInputs(t *testing.T) {
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	run1, _ := runSvc.CreateRun(
+		[]recon.Record{{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal}},
+		[]recon.Record{{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal}},
+		"b.csv", "l.csv", cfg,
+	)
+
+	run2, _ := runSvc.CreateRun(
+		[]recon.Record{{Reference: "B", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal}},
+		[]recon.Record{{Reference: "B", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceInternal}},
+		"b.csv", "l.csv", cfg,
+	)
+
+	assert.NotEqual(t, run1.InputFingerprint, run2.InputFingerprint,
+		"different inputs should produce different fingerprints")
+}
+
+// ---------------------------------------------------------------------------
+// Report Download Tests — VAL-REPORT-005, VAL-REPORT-006, VAL-REPORT-007, VAL-REPORT-009, VAL-REPORT-010
+// ---------------------------------------------------------------------------
+
+func TestDownloadReportReturnsCSV(t *testing.T) {
+	// VAL-REPORT-005: Download report targets currently selected historical run
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.DownloadReport(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	ct := rec.Header().Get("Content-Type")
+	assert.Contains(t, ct, "text/csv")
+	cd := rec.Header().Get("Content-Disposition")
+	assert.Contains(t, cd, "attachment")
+	assert.Contains(t, cd, "rekon_report_")
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "Run ID")
+	assert.Contains(t, body, run.ID)
+	assert.Contains(t, body, "Input Fingerprint")
+	assert.Contains(t, body, run.InputFingerprint)
+	assert.Contains(t, body, "Rule Fingerprint")
+	assert.Contains(t, body, run.RuleFingerprint)
+	assert.Contains(t, body, "Match Rate")
+	assert.Contains(t, body, "Matched Amount")
+	assert.Contains(t, body, "Unmatched Amount")
+	assert.Contains(t, body, "Total Breaks")
+}
+
+func TestDownloadReportContainsRequiredFields(t *testing.T) {
+	// VAL-REPORT-006: Downloaded report includes required row fields
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.DownloadReport(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+
+	assert.Contains(t, body, "Type")
+	assert.Contains(t, body, "ExternalRef")
+	assert.Contains(t, body, "InternalRef")
+	assert.Contains(t, body, "ExternalAmount")
+	assert.Contains(t, body, "InternalAmount")
+	assert.Contains(t, body, "BreakReason")
+	assert.Contains(t, body, "AppliedRule")
+	assert.Contains(t, body, "CurrentStatus")
+
+	assert.Contains(t, body, "matched")
+	assert.Contains(t, body, "exact reference")
+	assert.Contains(t, body, "orphan external")
+	assert.Contains(t, body, "orphan internal")
+}
+
+func TestDownloadReportRowConsistentWithRunDetail(t *testing.T) {
+	// VAL-REPORT-007: On-screen run detail and exported report stay row-consistent
+	h, run := setupWithRun(t)
+
+	reqDetail := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	reqDetail = reqDetail.WithContext(withRouteContext(reqDetail.Context(), rctx))
+	recDetail := httptest.NewRecorder()
+	h.RunDetail(recDetail, reqDetail)
+
+	detailBody := recDetail.Body.String()
+
+	reqReport := httptest.NewRequest("GET", "/runs/"+run.ID+"/report", nil)
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run.ID)
+	reqReport = reqReport.WithContext(withRouteContext(reqReport.Context(), rctx2))
+	recReport := httptest.NewRecorder()
+	h.DownloadReport(recReport, reqReport)
+
+	csvBody := recReport.Body.String()
+
+	if strings.Contains(detailBody, "orphan external") {
+		assert.Contains(t, csvBody, "orphan external")
+	}
+	if strings.Contains(detailBody, "orphan internal") {
+		assert.Contains(t, csvBody, "orphan internal")
+	}
+	assert.Contains(t, csvBody, "Total Breaks")
+}
+
+func TestDownloadReportForHistoricalRunAfterLaterActivity(t *testing.T) {
+	// VAL-REPORT-009: Historical export remains snapshot-backed after later activity
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	bankRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+	run1, err := h.runSvc.CreateRun(bankRecs1, ledgerRecs1, "b1.csv", "l1.csv", cfg)
+	require.NoError(t, err)
+
+	reqBefore := httptest.NewRequest("GET", "/runs/"+run1.ID+"/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run1.ID)
+	reqBefore = reqBefore.WithContext(withRouteContext(reqBefore.Context(), rctx))
+	recBefore := httptest.NewRecorder()
+	h.DownloadReport(recBefore, reqBefore)
+	csvBefore := recBefore.Body.String()
+
+	time.Sleep(5 * time.Millisecond)
+
+	bankRecs2 := []recon.Record{
+		{Reference: "INV-999", Amount: testAmt("999999", "IDR"), Date: testDate(2026, 5, 3), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs2 := []recon.Record{
+		{Reference: "INV-999", Amount: testAmt("999999", "IDR"), Date: testDate(2026, 5, 3), SourceRole: recon.SourceInternal},
+	}
+	h.runSvc.CreateRun(bankRecs2, ledgerRecs2, "b2.csv", "l2.csv", cfg)
+
+	reqAfter := httptest.NewRequest("GET", "/runs/"+run1.ID+"/report", nil)
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run1.ID)
+	reqAfter = reqAfter.WithContext(withRouteContext(reqAfter.Context(), rctx2))
+	recAfter := httptest.NewRecorder()
+	h.DownloadReport(recAfter, reqAfter)
+	csvAfter := recAfter.Body.String()
+
+	assert.Contains(t, csvBefore, run1.ID)
+	assert.Contains(t, csvAfter, run1.ID)
+	assert.Contains(t, csvBefore, run1.InputFingerprint)
+	assert.Contains(t, csvAfter, run1.InputFingerprint)
+	assert.Contains(t, csvBefore, run1.RuleFingerprint)
+	assert.Contains(t, csvAfter, run1.RuleFingerprint)
+	assert.Contains(t, csvBefore, "b1.csv")
+	assert.Contains(t, csvAfter, "b1.csv")
+	assert.NotContains(t, csvAfter, "b2.csv", "historical report should not contain newer run data")
+}
+
+func TestDownloadReportForNonexistentRun(t *testing.T) {
+	// VAL-REPORT-010: Report download failure preserves selected run context
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/runs/nonexistent-id/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", "nonexistent-id")
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.DownloadReport(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Report Download Failed")
+	assert.Contains(t, body, "Run not found")
+	assert.Contains(t, body, "Retry Download")
+	assert.Contains(t, body, "Return to Run Detail")
+}
+
+func TestDownloadReportAfterWorkflowActions(t *testing.T) {
+	// Report download after workflow actions still works for correct run
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	if len(cases) > 0 {
+		_, err = h.investigate.AssignOwner(cases[0].ID, "Alice")
+		require.NoError(t, err)
+		_, err = h.investigate.ChangeStatus(cases[0].ID, "under_review")
+		require.NoError(t, err)
+	}
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.DownloadReport(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, run.ID)
+	assert.Contains(t, body, run.InputFingerprint)
+	if len(cases) > 0 {
+		assert.Contains(t, body, "under review")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ListRuns Sorting Tests
+// ---------------------------------------------------------------------------
+
+func TestListRunsSortsNewestFirst(t *testing.T) {
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	recs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	recs2 := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run1, _ := runSvc.CreateRun(recs, recs2, "b.csv", "l.csv", cfg)
+	time.Sleep(10 * time.Millisecond)
+	run2, _ := runSvc.CreateRun(recs, recs2, "b.csv", "l.csv", cfg)
+
+	runs := runSvc.ListRuns()
+	require.GreaterOrEqual(t, len(runs), 2)
+
+	ids := make([]string, len(runs))
+	for i, r := range runs {
+		ids[i] = r.ID
+	}
+	assert.Equal(t, run2.ID, ids[0], "newest run should be first")
+	assert.Contains(t, ids, run1.ID)
+}
+
+func TestListRunsEmptyWhenNoRuns(t *testing.T) {
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	runs := runSvc.ListRuns()
+	assert.Equal(t, 0, len(runs), "should be empty when no runs exist")
+}
+
+// ---------------------------------------------------------------------------
+// Report Error Handler Tests
+// ---------------------------------------------------------------------------
+
+func TestReportErrorHandlerReturnsErrorFragment(t *testing.T) {
+	h := setupTestHandler(t)
+
+	req := httptest.NewRequest("GET", "/runs/test-run-id/report-error", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", "test-run-id")
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.ReportError(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Report Download Failed")
+	assert.Contains(t, body, "Please try again")
+	assert.Contains(t, body, "Retry Download")
+}

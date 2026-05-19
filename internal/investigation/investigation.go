@@ -209,6 +209,15 @@ func (s *Service) GetCase(id string) (*Case, error) {
 	return c, nil
 }
 
+// GetCaseBySeed retrieves a break case by run ID and seed ID.
+func (s *Service) GetCaseBySeed(runID, seedID string) (*Case, error) {
+	c, ok := s.store.GetCaseBySeed(runID, seedID)
+	if !ok {
+		return nil, fmt.Errorf("case for run %s seed %s not found", runID, seedID)
+	}
+	return c, nil
+}
+
 // ListCasesByRun returns all break cases for a run.
 func (s *Service) ListCasesByRun(runID string) ([]Case, error) {
 	return s.store.ListCasesByRun(runID)

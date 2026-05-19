@@ -56,8 +56,6 @@ func (s *RunStore) GetRun(id string) (*RunRecord, bool) {
 }
 
 // ListRuns returns all completed runs sorted newest first.
-// Currently returns in arbitrary order; Postgres-backed store will
-// add proper ordering.
 func (s *RunStore) ListRuns() []*RunRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -65,6 +63,9 @@ func (s *RunStore) ListRuns() []*RunRecord {
 	for _, run := range s.runs {
 		result = append(result, run)
 	}
+	sort.SliceStable(result, func(i, j int) bool {
+		return result[i].CompletedAt.After(result[j].CompletedAt)
+	})
 	return result
 }
 

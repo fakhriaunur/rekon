@@ -304,8 +304,25 @@
       <p><a href="/runs/{{.Run.ID}}/breaks">View Break Investigation &rarr;</a></p>
     </div>
 
+    {{/* Report Download — VAL-REPORT-005 */}}
+    <div class="card section">
+      <div class="section-header">
+        <h2>Report Export</h2>
+      </div>
+      <p style="font-size:0.85rem;color:#555;margin-bottom:0.5rem;">
+        Download a CSV report for this reconciliation run. The report includes run identity,
+        fingerprints, matched records, and residual break details.
+      </p>
+      <div id="report-actions">
+        <a href="/runs/{{.Run.ID}}/report" class="btn btn-sm" hx-get="/runs/{{.Run.ID}}/report" hx-target="#report-error-banner" hx-swap="outerHTML" hx-trigger="click" target="_blank">Download Report (CSV)</a>
+      </div>
+      <div id="report-error-banner"></div>
+    </div>
+
     <div class="nav">
       <a href="/">&larr; Back to Dashboard</a>
+      &middot;
+      <a href="/history">Run History</a>
       &middot;
       <a href="/intake">New Reconciliation Run</a>
     </div>

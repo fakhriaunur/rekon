@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/fakhriaunur/rekon/internal/app"
@@ -418,6 +419,180 @@ func (h *Handler) RunDetail(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = h.tmpl.ExecuteTemplate(w, "run_detail.html", data)
+}
+
+// ---------------------------------------------------------------------------
+// Run History Handlers
+// ---------------------------------------------------------------------------
+
+// HistoryPage renders the run history list with all completed runs.
+// Shows empty state when no runs exist.
+func (h *Handler) HistoryPage(w http.ResponseWriter, r *http.Request) {
+	runs := h.runSvc.ListRuns()
+
+	summaries := make([]app.RunSummary, 0, len(runs))
+	for _, run := range runs {
+		summaries = append(summaries, app.ToRunSummary(run))
+	}
+
+	hasRuns := len(summaries) > 0
+
+	data := map[string]interface{}{
+		"Runs":    summaries,
+		"HasRuns": hasRuns,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "run_history.html", data)
+}
+
+// ---------------------------------------------------------------------------
+// Report Download Handler
+// ---------------------------------------------------------------------------
+
+// DownloadReport generates a CSV report for the selected run.
+// The report includes run identity, fingerprints, and row-level data
+// for matched records and residual breaks.
+func (h *Handler) DownloadReport(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
+	if runID == "" {
+		http.Error(w, "run ID required", http.StatusBadRequest)
+		return
+	}
+
+	run, err := h.runSvc.GetRun(runID)
+	if err != nil {
+		// Return htmx error fragment so context is preserved.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = h.tmpl.ExecuteTemplate(w, "_report_error.html", map[string]interface{}{
+			"RunID": runID,
+			"Error": "Run not found. It may have been deleted or never existed.",
+		})
+		return
+	}
+
+	outcome := run.Snapshot.Outcome
+
+	// Build CSV content.
+	var buf strings.Builder
+
+	// Header block: run identity and fingerprints.
+	buf.WriteString(fmt.Sprintf("Run ID,%s\n", run.ID))
+	buf.WriteString(fmt.Sprintf("Status,%s\n", run.Status))
+	buf.WriteString(fmt.Sprintf("Completed At,%s\n", run.CompletedAt.Format("2006-01-02 15:04:05 MST")))
+	buf.WriteString(fmt.Sprintf("Bank File,%s\n", run.BankFilename))
+	buf.WriteString(fmt.Sprintf("Ledger File,%s\n", run.LedgerFilename))
+	buf.WriteString(fmt.Sprintf("Input Fingerprint,%s\n", run.InputFingerprint))
+	buf.WriteString(fmt.Sprintf("Rule Fingerprint,%s\n", run.RuleFingerprint))
+	buf.WriteString(fmt.Sprintf("Match Rate,%s\n", fmt.Sprintf("%.1f%%", outcome.MatchRate()*100)))
+	buf.WriteString(fmt.Sprintf("Matched Amount,%s\n", outcome.MatchedAmount.String()))
+	buf.WriteString(fmt.Sprintf("Unmatched Amount,%s\n", outcome.UnmatchedAmount.String()))
+	buf.WriteString(fmt.Sprintf("Total Breaks,%d\n", len(outcome.BreakSeeds)))
+	buf.WriteString("\n")
+
+	// Column headers for detail rows.
+	buf.WriteString("Type,ExternalRef,InternalRef,ExternalAmount,InternalAmount,BreakReason,AppliedRule,CurrentStatus\n")
+
+	// Matched records.
+	for _, m := range outcome.Matches {
+		status := "matched"
+		reason := ""
+		buf.WriteString(fmt.Sprintf("matched,%s,%s,%s,%s,%s,%s,%s\n",
+			escapeCSV(m.ExternalRef),
+			escapeCSV(m.InternalRef),
+			"", "",
+			escapeCSV(reason),
+			escapeCSV(m.Rule.String()),
+			status,
+		))
+	}
+
+	// Residual break records.
+	for _, b := range outcome.BreakSeeds {
+		extRef := ""
+		intRef := ""
+		extAmt := ""
+		intAmt := ""
+		if b.ExternalRecord != nil {
+			extRef = b.ExternalRecord.Reference
+			extAmt = b.ExternalRecord.Amount.String()
+		}
+		if b.InternalRecord != nil {
+			intRef = b.InternalRecord.Reference
+			intAmt = b.InternalRecord.Amount.String()
+		}
+
+		ruleCtx := ""
+		switch b.Type {
+		case recon.BreakOrphanExternal:
+			ruleCtx = "orphan external - no matching internal"
+		case recon.BreakOrphanInternal:
+			ruleCtx = "orphan internal - no matching external"
+		case recon.BreakAmountMismatch:
+			ruleCtx = "amount mismatch - difference exceeds tolerance"
+		}
+
+		// Get current workflow status for this break if available.
+		caseStatus := "open"
+		if h.investigate != nil {
+			// Look up the case by seed.
+			seedID := b.SeedID()
+			bc, err := h.investigate.GetCaseBySeed(runID, seedID)
+			if err == nil && bc != nil {
+				caseStatus = bc.Status.String()
+			}
+		}
+
+		buf.WriteString(fmt.Sprintf("%s,%s,%s,%s,%s,%s,%s,%s\n",
+			escapeCSV(b.Type.String()),
+			escapeCSV(extRef),
+			escapeCSV(intRef),
+			escapeCSV(extAmt),
+			escapeCSV(intAmt),
+			escapeCSV(b.Reason),
+			escapeCSV(ruleCtx),
+			caseStatus,
+		))
+	}
+
+	// Write CSV response.
+	filename := fmt.Sprintf("rekon_report_%s.csv", run.ID[:8])
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(buf.String()))
+}
+
+// escapeCSV wraps a value in quotes if it contains commas, quotes, or newlines.
+func escapeCSV(s string) string {
+	if strings.ContainsAny(s, "\",\n\r") {
+		s = strings.ReplaceAll(s, "\"", "\"\"")
+		return "\"" + s + "\""
+	}
+	return s
+}
+
+// ReportError returns an error fragment for report download failures.
+// Preserves selected run context and allows retry.
+func (h *Handler) ReportError(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = h.tmpl.ExecuteTemplate(w, "_report_error.html", map[string]interface{}{
+		"RunID": runID,
+		"Error": "Report download failed. Please try again.",
+	})
+}
+
+// RegisterHistoryRoutes adds run history routes.
+func (h *Handler) RegisterHistoryRoutes(r chi.Router) {
+	r.Get("/history", h.HistoryPage)
+}
+
+// RegisterReportRoutes adds report download routes.
+func (h *Handler) RegisterReportRoutes(r chi.Router) {
+	r.Get("/runs/{id}/report", h.DownloadReport)
+	r.Get("/runs/{id}/report-error", h.ReportError)
 }
 
 // RemoveSessionRunError clears the run error on a session.
