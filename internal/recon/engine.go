@@ -11,9 +11,11 @@ import (
 
 // Match is a single matched pair produced by the reconciliation engine.
 type Match struct {
-	ExternalID RecordIdentity
-	InternalID RecordIdentity
-	Rule       MatchRule
+	ExternalID  RecordIdentity
+	InternalID  RecordIdentity
+	ExternalRef string
+	InternalRef string
+	Rule        MatchRule
 }
 
 // RunOutcome is the deterministic result of running reconciliation on a
@@ -128,9 +130,11 @@ func (e *Engine) Run(externals, internal []Record) RunOutcome {
 			within := isWithinTolerance(extRec.Amount, intRec.Amount, absTolerance, bps)
 			if within {
 				matches = append(matches, Match{
-					ExternalID: extRec.Identity,
-					InternalID: intRec.Identity,
-					Rule:       MatchExactRef,
+					ExternalID:  extRec.Identity,
+					InternalID:  intRec.Identity,
+					ExternalRef: extRec.Reference,
+					InternalRef: intRec.Reference,
+					Rule:        MatchExactRef,
 				})
 				extMatchedSet[extRec.Identity] = true
 				intMatchedSet[intRec.Identity] = true
@@ -194,9 +198,11 @@ func (e *Engine) Run(externals, internal []Record) RunOutcome {
 
 			if matchedInt != nil {
 				matches = append(matches, Match{
-					ExternalID: extRec.Identity,
-					InternalID: matchedInt.Identity,
-					Rule:       MatchAmountDateWindow,
+					ExternalID:  extRec.Identity,
+					InternalID:  matchedInt.Identity,
+					ExternalRef: extRec.Reference,
+					InternalRef: matchedInt.Reference,
+					Rule:        MatchAmountDateWindow,
 				})
 				extMatchedSet[extRec.Identity] = true
 				intMatchedSet[matchedInt.Identity] = true
@@ -248,9 +254,11 @@ func (e *Engine) Run(externals, internal []Record) RunOutcome {
 
 			if matchedInt != nil {
 				matches = append(matches, Match{
-					ExternalID: extRec.Identity,
-					InternalID: matchedInt.Identity,
-					Rule:       MatchTolerance,
+					ExternalID:  extRec.Identity,
+					InternalID:  matchedInt.Identity,
+					ExternalRef: extRec.Reference,
+					InternalRef: matchedInt.Reference,
+					Rule:        MatchTolerance,
 				})
 				extMatchedSet[extRec.Identity] = true
 				intMatchedSet[matchedInt.Identity] = true

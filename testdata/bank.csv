@@ -1,0 +1,4 @@
+reference,amount,date,description
+INV-001,100000.00,2026-05-01,Bank payment 1
+INV-002,200000.00,2026-05-02,Bank payment 2
+INV-003,150000.00,2026-05-03,Bank payment 3

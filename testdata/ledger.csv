@@ -1,0 +1,4 @@
+reference,amount,date,description
+INV-001,100000.00,2026-05-01,Ledger entry 1
+INV-004,250000.00,2026-05-04,Ledger entry 2
+INV-005,300000.00,2026-05-05,Ledger entry 3

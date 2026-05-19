@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/fakhriaunur/rekon/internal/ingest"
+	"github.com/fakhriaunur/rekon/internal/money"
+	"github.com/fakhriaunur/rekon/internal/recon"
+	"github.com/fakhriaunur/rekon/internal/repo"
 )
 
 // IntakeSession holds the in-memory validation state for a single intake
@@ -176,5 +179,257 @@ func newSessionID() string {
 	return hex.EncodeToString(b)
 }
 
-// Ensure fmt is used.
-var _ = fmt.Sprintf
+// ---------------------------------------------------------------------------
+// RunService — orchestrates reconciliation run creation and retrieval.
+// ---------------------------------------------------------------------------
+
+// RunConfig holds the rule configuration for a reconciliation run.
+type RunConfig struct {
+	ExactRefEnabled bool
+	DateWindowDays  int
+	ToleranceAmount string // decimal string
+	ToleranceBPS    int
+	DefaultCurrency string
+}
+
+// ToRuleConfig converts the RunConfig to a recon.RuleConfig.
+func (c RunConfig) ToRuleConfig() recon.RuleConfig {
+	amt, _ := money.DecimalFromString(c.ToleranceAmount)
+	return recon.RuleConfig{
+		ExactRefEnabled:  c.ExactRefEnabled,
+		DateWindowDays:   c.DateWindowDays,
+		ToleranceAmount:  money.NewAmount(amt, c.DefaultCurrency),
+		ToleranceBPS:     c.ToleranceBPS,
+		DefaultCurrency:  c.DefaultCurrency,
+	}
+}
+
+// RunRecord is the application-level representation of a completed run
+// with its full snapshot data, used by handlers and templates.
+type RunRecord struct {
+	ID             string
+	Status         string
+	CreatedAt      time.Time
+	CompletedAt    time.Time
+	BankFilename   string
+	LedgerFilename string
+	InputFingerprint string
+	RuleFingerprint  string
+	Snapshot       recon.RunSnapshot
+}
+
+// MatchRow is a display-ready match row for templates.
+type MatchRow struct {
+	ExternalRef string
+	InternalRef string
+	ExternalAmt string
+	InternalAmt string
+	RuleLabel   string
+	RuleDetail  string // additional rule-specific context
+}
+
+// BreakRow is a display-ready residual break row for templates.
+type BreakRow struct {
+	Type        string
+	SourceRole  string // "external", "internal", or "both"
+	ExternalRef string
+	InternalRef string
+	ExternalAmt string
+	InternalAmt string
+	BreakReason string
+	RuleContext string
+	DiffAmt     string // for amount mismatch: the difference
+}
+
+// RunService orchestrates reconciliation run creation.
+type RunService struct {
+	store       RunStoreInterface
+	currency    string
+}
+
+// RunStoreInterface abstracts persistence for run records.
+type RunStoreInterface interface {
+	SaveRun(run *repo.RunRecord)
+	GetRun(id string) (*repo.RunRecord, bool)
+}
+
+// NewRunService creates a run service backed by the given store.
+func NewRunService(store RunStoreInterface, currency string) *RunService {
+	return &RunService{
+		store:    store,
+		currency: currency,
+	}
+}
+
+// CreateRun executes a full reconciliation run: assigns identities, runs
+// the engine, persists results, and returns the run ID.
+func (s *RunService) CreateRun(bankRecords, ledgerRecords []recon.Record, bankFilename, ledgerFilename string, cfg RunConfig) (*RunRecord, error) {
+	runID := newRunID()
+
+	// Assign run-scoped identities.
+	for i := range bankRecords {
+		bankRecords[i].Identity = recon.RecordIdentity{RunID: runID, Sequence: i}
+	}
+	offset := len(bankRecords)
+	for i := range ledgerRecords {
+		ledgerRecords[i].Identity = recon.RecordIdentity{RunID: runID, Sequence: offset + i}
+	}
+
+	// Compute fingerprints.
+	ruleCfg := cfg.ToRuleConfig()
+	inputFP := recon.ComputeInputFingerprint(bankRecords, ledgerRecords)
+	ruleFP := recon.ComputeRuleFingerprint(ruleCfg)
+
+	// Run engine.
+	engine := recon.NewEngine(ruleCfg)
+	outcome := engine.Run(bankRecords, ledgerRecords)
+
+	now := time.Now().UTC()
+
+	// Build snapshot.
+	snapshot := recon.RunSnapshot{
+		RunID:            runID,
+		CompletedAt:      now,
+		InputFingerprint: inputFP,
+		RuleFingerprint:  ruleFP,
+		Outcome:          outcome,
+	}
+
+	// Build run record and persist.
+	runRecord := &repo.RunRecord{
+		ID:             runID,
+		Status:         "completed",
+		CreatedAt:      now,
+		CompletedAt:    now,
+		BankFilename:   bankFilename,
+		LedgerFilename: ledgerFilename,
+		Snapshot:       &snapshot,
+	}
+	s.store.SaveRun(runRecord)
+
+	appRecord := s.recordFromRepo(runRecord)
+	return appRecord, nil
+}
+
+// GetRun retrieves a run record by ID.
+func (s *RunService) GetRun(id string) (*RunRecord, error) {
+	repoRecord, ok := s.store.GetRun(id)
+	if !ok {
+		return nil, fmt.Errorf("run %s not found", id)
+	}
+	return s.recordFromRepo(repoRecord), nil
+}
+
+// recordFromRepo converts a repo.RunRecord to an app-level RunRecord.
+func (s *RunService) recordFromRepo(r *repo.RunRecord) *RunRecord {
+	if r == nil || r.Snapshot == nil {
+		return nil
+	}
+	return &RunRecord{
+		ID:               r.ID,
+		Status:           r.Status,
+		CreatedAt:        r.CreatedAt,
+		CompletedAt:      r.CompletedAt,
+		BankFilename:     r.BankFilename,
+		LedgerFilename:   r.LedgerFilename,
+		InputFingerprint: string(r.Snapshot.InputFingerprint),
+		RuleFingerprint:  string(r.Snapshot.RuleFingerprint),
+		Snapshot:         *r.Snapshot,
+	}
+}
+
+// ToMatchRows converts matches to display-ready rows.
+func ToMatchRows(matches []recon.Match, externals, internal []recon.Record) []MatchRow {
+	// Build lookup maps for record amounts.
+	extAmtByID := make(map[recon.RecordIdentity]string)
+	intAmtByID := make(map[recon.RecordIdentity]string)
+	for _, r := range externals {
+		extAmtByID[r.Identity] = r.Amount.String()
+	}
+	for _, r := range internal {
+		intAmtByID[r.Identity] = r.Amount.String()
+	}
+
+	rows := make([]MatchRow, 0, len(matches))
+	for _, m := range matches {
+		extAmt, _ := extAmtByID[m.ExternalID]
+		intAmt, _ := intAmtByID[m.InternalID]
+
+		row := MatchRow{
+			ExternalRef: m.ExternalRef,
+			InternalRef: m.InternalRef,
+			ExternalAmt: extAmt,
+			InternalAmt: intAmt,
+			RuleLabel:   m.Rule.String(),
+		}
+		// Rule context details.
+		switch m.Rule {
+		case recon.MatchExactRef:
+			row.RuleDetail = "Exact reference match"
+		case recon.MatchAmountDateWindow:
+			row.RuleDetail = "Amount + date window match"
+		case recon.MatchTolerance:
+			if m.ExternalRef == "" {
+				row.RuleDetail = "Tolerance match by amount/date proximity"
+			} else {
+				row.RuleDetail = "Tolerance match"
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// ToBreakRows converts break seeds to display-ready rows.
+func ToBreakRows(seeds []recon.BreakSeed) []BreakRow {
+	rows := make([]BreakRow, 0, len(seeds))
+	for _, b := range seeds {
+		row := BreakRow{
+			Type:        b.Type.String(),
+			BreakReason: b.Reason,
+		}
+		switch b.Type {
+		case recon.BreakOrphanExternal:
+			row.SourceRole = "external"
+			if b.ExternalRecord != nil {
+				row.ExternalRef = b.ExternalRecord.Reference
+				row.ExternalAmt = b.ExternalRecord.Amount.String()
+			}
+			row.RuleContext = "No matching internal record found"
+		case recon.BreakOrphanInternal:
+			row.SourceRole = "internal"
+			if b.InternalRecord != nil {
+				row.InternalRef = b.InternalRecord.Reference
+				row.InternalAmt = b.InternalRecord.Amount.String()
+			}
+			row.RuleContext = "No matching external record found"
+		case recon.BreakAmountMismatch:
+			row.SourceRole = "both"
+			if b.ExternalRecord != nil {
+				row.ExternalRef = b.ExternalRecord.Reference
+				row.ExternalAmt = b.ExternalRecord.Amount.String()
+			}
+			if b.InternalRecord != nil {
+				row.InternalRef = b.InternalRecord.Reference
+				row.InternalAmt = b.InternalRecord.Amount.String()
+			}
+			diff, err := b.ExternalRecord.Amount.Sub(b.InternalRecord.Amount)
+			if err == nil {
+				row.DiffAmt = diff.Abs().String()
+			}
+			row.RuleContext = "Amount difference exceeds tolerance"
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// newRunID generates a random UUID-style run ID.
+func newRunID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// Ensure imports are used.
+var _ = money.DecimalFromString

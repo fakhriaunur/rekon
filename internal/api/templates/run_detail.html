@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rekon — Run {{.Run.ID}}</title>
+  <script src="/static/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 2rem; }
+    .container { max-width: 960px; margin: 0 auto; }
+
+    /* Header */
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    .subtitle { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+
+    /* Cards */
+    .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.5rem; margin-bottom: 1rem; }
+    .card h2 { font-size: 1.1rem; margin-bottom: 0.75rem; }
+    .card p { font-size: 0.85rem; color: #555; }
+
+    /* KPIs */
+    .kpi-row { display: flex; gap: 1rem; flex-wrap: wrap; }
+    .kpi { text-align: center; background: #f8f9fa; padding: 1rem 1.5rem; border-radius: 8px; min-width: 140px; flex: 1; }
+    .kpi-value { display: block; font-size: 1.75rem; font-weight: 700; }
+    .kpi-label { display: block; font-size: 0.75rem; color: #888; text-transform: uppercase; letter-spacing: 0.5px; margin-top: 0.25rem; }
+    .kpi-primary .kpi-value { color: #0066cc; }
+    .kpi-success .kpi-value { color: #28a745; }
+    .kpi-warning .kpi-value { color: #dc3545; }
+    .kpi-neutral .kpi-value { color: #333; }
+
+    /* Run identity */
+    .run-meta { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0.5rem; font-size: 0.85rem; color: #555; }
+    .run-meta dt { font-weight: 600; color: #333; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; }
+    .run-meta dd { margin-bottom: 0.5rem; }
+
+    /* Break type badges */
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .badge-orphan-ext { background: #fff3cd; color: #856404; }
+    .badge-orphan-int { background: #cce5ff; color: #004085; }
+    .badge-mismatch { background: #f8d7da; color: #721c24; }
+    .badge-matched { background: #d4edda; color: #155724; }
+
+    /* Tables */
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th { text-align: left; padding: 0.5rem; border-bottom: 2px solid #dee2e6; font-weight: 600; color: #555; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; }
+    td { padding: 0.5rem; border-bottom: 1px solid #eee; }
+    tr:hover { background: #f8f9fa; }
+    .table-empty { text-align: center; padding: 2rem; color: #999; font-style: italic; }
+
+    /* Zero break state */
+    .zero-break { text-align: center; padding: 2rem; background: #d4edda; border: 1px solid #c3e6cb; border-radius: 8px; color: #155724; }
+    .zero-break-icon { font-size: 2rem; margin-bottom: 0.5rem; }
+    .zero-break h3 { font-size: 1.1rem; margin-bottom: 0.5rem; }
+    .zero-break p { font-size: 0.9rem; }
+    .zero-break-sub { margin-top: 0.5rem; font-size: 0.8rem; color: #6c757d; }
+
+    /* Navigation */
+    .nav { margin-top: 1.5rem; font-size: 0.85rem; }
+    .nav a { color: #0066cc; text-decoration: none; }
+    .nav a:hover { text-decoration: underline; }
+
+    /* Section layout */
+    .section { margin-top: 1rem; }
+    .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; }
+    .section-header h2 { margin: 0; }
+
+    /* Count badge */
+    .count-badge { display: inline-block; background: #e9ecef; padding: 0.15rem 0.5rem; border-radius: 12px; font-size: 0.75rem; color: #555; margin-left: 0.5rem; }
+
+    /* Rule detail text */
+    .rule-text { font-size: 0.8rem; color: #555; }
+    .ref-text { font-family: monospace; font-size: 0.85rem; }
+    .amt-text { font-family: monospace; font-size: 0.85rem; text-align: right; }
+    .diff-text { color: #dc3545; font-size: 0.8rem; }
+
+    /* Match rows emphasis */
+    .match-exact-ref td:first-child { border-left: 3px solid #28a745; }
+    .match-date-window td:first-child { border-left: 3px solid #0066cc; }
+    .match-tolerance td:first-child { border-left: 3px solid #e67e22; }
+
+    /* Responsive */
+    @media (max-width: 640px) {
+      .kpi-row { flex-direction: column; }
+      .run-meta { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Reconciliation Run</h1>
+    <p class="subtitle">Run result detail snapshot</p>
+
+    {{/* Run identity — VAL-MATCH-001 */}}
+    <div class="card">
+      <h2>Run Identity</h2>
+      <dl class="run-meta">
+        <dt>Run ID</dt>
+        <dd><code>{{.Run.ID}}</code></dd>
+        <dt>Status</dt>
+        <dd><span class="badge badge-matched">{{.Run.Status}}</span></dd>
+        <dt>Completed</dt>
+        <dd>{{.Run.CompletedAt.Format "2006-01-02 15:04:05 MST"}}</dd>
+        <dt>Source Pair</dt>
+        <dd>Bank Statement ↔ Internal Ledger</dd>
+        <dt>Bank File</dt>
+        <dd>{{.Run.BankFilename}}</dd>
+        <dt>Ledger File</dt>
+        <dd>{{.Run.LedgerFilename}}</dd>
+        <dt>Input Fingerprint</dt>
+        <dd><code style="font-size:0.7rem;">{{.Run.InputFingerprint}}</code></dd>
+        <dt>Rule Fingerprint</dt>
+        <dd><code style="font-size:0.7rem;">{{.Run.RuleFingerprint}}</code></dd>
+      </dl>
+    </div>
+
+    {{/* KPI summary — VAL-MATCH-002, VAL-MATCH-003 */}}
+    <div class="card">
+      <h2>Run Summary</h2>
+      <div class="kpi-row">
+        <div class="kpi kpi-primary">
+          <span class="kpi-value">{{.MatchRatePct}}</span>
+          <span class="kpi-label">Match Rate</span>
+        </div>
+        <div class="kpi kpi-success">
+          <span class="kpi-value">{{.MatchedDisplay}}</span>
+          <span class="kpi-label">Matched Amount</span>
+        </div>
+        <div class="kpi kpi-warning">
+          <span class="kpi-value">{{.UnmatchedDisplay}}</span>
+          <span class="kpi-label">Unmatched Amount</span>
+        </div>
+        <div class="kpi kpi-neutral">
+          <span class="kpi-value">{{len .Outcome.Matches}}</span>
+          <span class="kpi-label">Matched Pairs</span>
+        </div>
+      </div>
+    </div>
+
+    {{/* Accepted records */}}
+    <div class="card">
+      <h2>Record Counts</h2>
+      <div class="kpi-row">
+        <div class="kpi">
+          <span class="kpi-value">{{.Outcome.ExternalAccepted}}</span>
+          <span class="kpi-label">External Records</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-value">{{.Outcome.InternalAccepted}}</span>
+          <span class="kpi-label">Internal Records</span>
+        </div>
+        <div class="kpi kpi-success">
+          <span class="kpi-value">{{add .Outcome.ExternalMatched .Outcome.InternalMatched}}</span>
+          <span class="kpi-label">Total Matched</span>
+        </div>
+      </div>
+    </div>
+
+    {{/* Break type totals — VAL-MATCH-007 */}}
+    <div class="card">
+      <h2>Residual Breaks</h2>
+      <div class="kpi-row">
+        <div class="kpi">
+          <span class="kpi-value">{{.Outcome.BreakSeeds | len}}</span>
+          <span class="kpi-label">Total Breaks</span>
+        </div>
+        {{$counts := .BreakTypeCounts}}
+        {{$orphanExt := index $counts "orphan external"}}
+        {{$orphanInt := index $counts "orphan internal"}}
+        {{$amtMismatch := index $counts "amount mismatch"}}
+        <div class="kpi">
+          <span class="kpi-value">{{$orphanExt}}</span>
+          <span class="kpi-label">
+            <span class="badge badge-orphan-ext">Orphan Ext</span>
+          </span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-value">{{$orphanInt}}</span>
+          <span class="kpi-label">
+            <span class="badge badge-orphan-int">Orphan Int</span>
+          </span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-value">{{$amtMismatch}}</span>
+          <span class="kpi-label">
+            <span class="badge badge-mismatch">Amount Mismatch</span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    {{/* Match rows — VAL-MATCH-004, VAL-MATCH-005, VAL-MATCH-006 */}}
+    <div class="card section">
+      <div class="section-header">
+        <h2>Matched Records <span class="count-badge">{{len .MatchRows}}</span></h2>
+      </div>
+      {{if gt (len .MatchRows) 0}}
+      <table>
+        <thead>
+          <tr>
+            <th>External Ref</th>
+            <th>Internal Ref</th>
+            <th>External Amt</th>
+            <th>Internal Amt</th>
+            <th>Rule</th>
+            <th>Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $i, $row := .MatchRows}}
+          <tr class="match-{{if eq $row.RuleLabel "exact reference"}}exact-ref{{else if eq $row.RuleLabel "amount + date window"}}date-window{{else}}tolerance{{end}}">
+            <td><span class="ref-text">{{$row.ExternalRef}}</span></td>
+            <td><span class="ref-text">{{$row.InternalRef}}</span></td>
+            <td class="amt-text">{{$row.ExternalAmt}}</td>
+            <td class="amt-text">{{$row.InternalAmt}}</td>
+            <td>
+              <span class="badge badge-matched">{{$row.RuleLabel}}</span>
+            </td>
+            <td>
+              <span class="rule-text">{{$row.RuleDetail}}</span>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      <p class="table-empty">No matched records.</p>
+      {{end}}
+    </div>
+
+    {{/* Residual break rows — VAL-MATCH-008 */}}
+    <div class="card section">
+      <div class="section-header">
+        <h2>Residual Records <span class="count-badge">{{len .BreakRows}}</span></h2>
+      </div>
+      {{if .HasBreaks}}
+      <table>
+        <thead>
+          <tr>
+            <th>Type</th>
+            <th>External Ref</th>
+            <th>Internal Ref</th>
+            <th>External Amt</th>
+            <th>Internal Amt</th>
+            <th>Reason / Context</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range $i, $row := .BreakRows}}
+          <tr>
+            <td>
+              {{if eq $row.Type "orphan external"}}
+                <span class="badge badge-orphan-ext">{{$row.Type}}</span>
+              {{else if eq $row.Type "orphan internal"}}
+                <span class="badge badge-orphan-int">{{$row.Type}}</span>
+              {{else}}
+                <span class="badge badge-mismatch">{{$row.Type}}</span>
+              {{end}}
+            </td>
+            <td><span class="ref-text">{{$row.ExternalRef}}</span></td>
+            <td><span class="ref-text">{{$row.InternalRef}}</span></td>
+            <td class="amt-text">{{$row.ExternalAmt}}</td>
+            <td class="amt-text">{{$row.InternalAmt}}</td>
+            <td>
+              <span class="rule-text">{{$row.BreakReason}}</span>
+              {{if $row.DiffAmt}}
+                <br><span class="diff-text">Variance: {{$row.DiffAmt}}</span>
+              {{end}}
+              <br><span class="rule-text" style="font-size:0.75rem;color:#888;">{{$row.RuleContext}}</span>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}
+      {{/* Zero-break state — VAL-MATCH-013 */}}
+      <div class="zero-break">
+        <div class="zero-break-icon">&#10004;</div>
+        <h3>All records fully matched</h3>
+        <p>This run resolved all accepted records without any residual breaks.</p>
+        <p class="zero-break-sub">
+          {{.Outcome.ExternalAccepted}} external and {{.Outcome.InternalAccepted}} internal records all accounted for.
+          Match rate: {{.MatchRatePct}}.
+        </p>
+      </div>
+      {{end}}
+    </div>
+
+    <div class="nav">
+      <a href="/">&larr; Back to Dashboard</a>
+      &middot;
+      <a href="/intake">New Reconciliation Run</a>
+    </div>
+  </div>
+</body>
+</html>

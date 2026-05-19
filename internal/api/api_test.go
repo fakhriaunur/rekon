@@ -2,23 +2,31 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/fakhriaunur/rekon/internal/app"
 	"github.com/fakhriaunur/rekon/internal/ingest"
+	"github.com/fakhriaunur/rekon/internal/money"
+	"github.com/fakhriaunur/rekon/internal/recon"
+	"github.com/fakhriaunur/rekon/internal/repo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func setupTestHandler(t *testing.T) *IntakeHandler {
+func setupTestHandler(t *testing.T) *Handler {
 	t.Helper()
 	intakeSvc := app.NewIntakeService("IDR")
-	h, err := NewIntakeHandler(intakeSvc)
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+	h, err := NewHandler(intakeSvc, runSvc)
 	require.NoError(t, err)
 	return h
 }
@@ -330,26 +338,29 @@ func TestDuplicateSubmitPrevented(t *testing.T) {
 	uploadFile("bank", "reference,amount,date,description\nB-001,100000.00,2026-05-01,Bank")
 	uploadFile("ledger", "reference,amount,date,description\nL-001,100000.00,2026-05-01,Ledger")
 
-	// First create-run should succeed.
+	// First create-run should succeed and redirect with HX-Redirect.
 	req1 := httptest.NewRequest("POST", "/intake/create-run", strings.NewReader("session_id="+sessionID))
 	req1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec1 := httptest.NewRecorder()
 	h.CreateRun(rec1, req1)
 	assert.Equal(t, http.StatusOK, rec1.Code)
-	assert.Contains(t, rec1.Body.String(), "Run created successfully")
 
-	// Session should be busy now.
+	// Should get HX-Redirect header pointing to run detail.
+	redirect := rec1.Header().Get("HX-Redirect")
+	assert.Contains(t, redirect, "/runs/")
+
+	// Session should be busy now (set after first request).
 	session := h.intakeSvc.GetSession(sessionID)
 	require.NotNil(t, session)
 	assert.True(t, session.Busy)
 
-	// Second create-run should be blocked.
+	// Second create-run should be blocked (session is busy).
 	req2 := httptest.NewRequest("POST", "/intake/create-run", strings.NewReader("session_id="+sessionID))
 	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec2 := httptest.NewRecorder()
 	h.CreateRun(rec2, req2)
 	assert.Equal(t, http.StatusOK, rec2.Code)
-	// Should return busy state or disabled form.
+	// Should return busy state.
 	body := rec2.Body.String()
 	assert.Contains(t, body, "Processing...")
 }
@@ -432,4 +443,347 @@ func TestFileRoleLabels(t *testing.T) {
 	assert.Equal(t, "ledger", ingest.FileLedger.String())
 	assert.Equal(t, "Bank Statement CSV", ingest.FileBank.Label())
 	assert.Equal(t, "Internal Ledger CSV", ingest.FileLedger.Label())
+}
+
+// ---------------------------------------------------------------------------
+// Run result tests — VAL-INTAKE-012, VAL-INTAKE-013, VAL-MATCH-001-009, 011-013
+// ---------------------------------------------------------------------------
+
+// testAmt helper.
+func testAmt(val, cur string) money.Amount {
+	d, _ := money.DecimalFromString(val)
+	return money.NewAmount(d, cur)
+}
+
+// testDate helper.
+func testDate(year int, month time.Month, day int) time.Time {
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+}
+
+// withRouteContext adds chi route context to a request for URL params.
+func withRouteContext(ctx context.Context, rctx *chi.Context) context.Context {
+	return context.WithValue(ctx, chi.RouteCtxKey, rctx)
+}
+
+// setupWithRun creates a handler with a completed run and returns the handler
+// plus the created run record.
+func setupWithRun(t *testing.T) (*Handler, *app.RunRecord) {
+	t.Helper()
+	intakeSvc := app.NewIntakeService("IDR")
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+	h, err := NewHandler(intakeSvc, runSvc)
+	require.NoError(t, err)
+
+	// Create a run via the service directly.
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	bankRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+		{Reference: "INV-002", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+		{Reference: "INV-003", Amount: testAmt("300000", "IDR"), Date: testDate(2026, 5, 3), SourceRole: recon.SourceInternal},
+	}
+
+	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "bank.csv", "ledger.csv", cfg)
+	require.NoError(t, err)
+	require.NotNil(t, run)
+
+	return h, run
+}
+
+func TestCreateRunTransitionsToResults(t *testing.T) {
+	// VAL-INTAKE-012: Successful run creation transitions into run results
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload both files.
+	uploadFile := func(role string, content string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.WriteField("session_id", sessionID)
+		fw, _ := w.CreateFormFile("file", "test.csv")
+		_, _ = io.Copy(fw, strings.NewReader(content))
+		w.Close()
+		path := "/intake/" + role
+		req := httptest.NewRequest("POST", path, &buf)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		if role == "bank" {
+			h.UploadBank(httptest.NewRecorder(), req)
+		} else {
+			h.UploadLedger(httptest.NewRecorder(), req)
+		}
+	}
+	uploadFile("bank", "reference,amount,date,description\nB-001,100000.00,2026-05-01,Bank")
+	uploadFile("ledger", "reference,amount,date,description\nL-001,100000.00,2026-05-01,Ledger")
+
+	// Create run.
+	req := httptest.NewRequest("POST", "/intake/create-run", strings.NewReader("session_id="+sessionID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.CreateRun(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	// Should have HX-Redirect header to navigate to run results.
+	redirect := rec.Header().Get("HX-Redirect")
+	assert.Contains(t, redirect, "/runs/")
+	assert.NotEqual(t, "", redirect, "should redirect to run result page")
+}
+
+func TestRunDetailShowsRunIdentity(t *testing.T) {
+	// VAL-MATCH-001: Completed run shows identity, source pair, completion time
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+
+	// Run identity elements
+	assert.Contains(t, body, run.ID)
+	assert.Contains(t, body, "completed")
+	assert.Contains(t, body, "Bank Statement")
+	assert.Contains(t, body, "Internal Ledger")
+	assert.Contains(t, body, run.BankFilename)
+	assert.Contains(t, body, run.LedgerFilename)
+}
+
+func TestRunDetailShowsMatchRateKPI(t *testing.T) {
+	// VAL-MATCH-002: Match rate is primary KPI
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "Match Rate")
+	assert.Contains(t, body, "%")
+	// With the fixture: INV-001 matched (2/4=50%)
+	assert.Contains(t, body, "50.0%")
+}
+
+func TestRunDetailShowsAmountMetrics(t *testing.T) {
+	// VAL-MATCH-003: Matched and unmatched amounts
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "Matched Amount")
+	assert.Contains(t, body, "Unmatched Amount")
+	// Matched: INV-001 external (100000) = 100000
+	// Unmatched: INV-002 (200000) + INV-003 (300000) = 500000
+	assert.Contains(t, body, "100000")
+	assert.Contains(t, body, "500000")
+}
+
+func TestRunDetailShowsMatchRowsWithRuleLabels(t *testing.T) {
+	// VAL-MATCH-004, 005, 006: Match rows with rule labels
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	// Should have Matched Records section
+	assert.Contains(t, body, "Matched Records")
+	// The match should be exact reference
+	assert.Contains(t, body, "exact reference")
+}
+
+func TestRunDetailShowsBreakTotals(t *testing.T) {
+	// VAL-MATCH-007: Snapshot break totals
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	// Should have Residual Breaks section with total
+	assert.Contains(t, body, "Residual Breaks")
+	assert.Contains(t, body, "Total Breaks")
+	// 2 unmatched records = 2 breaks
+	assert.Contains(t, body, "2")
+}
+
+func TestRunDetailShowsBreakRowsWithReasons(t *testing.T) {
+	// VAL-MATCH-008: Residual rows show break reason and rule context
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	// Should show Residual Records section
+	assert.Contains(t, body, "Residual Records")
+	// Should show break types
+	assert.Contains(t, body, "orphan external")
+	assert.Contains(t, body, "orphan internal")
+	// Should show break reasons
+	assert.Contains(t, body, "no matching")
+}
+
+func TestRunDetailDeterministicOnReload(t *testing.T) {
+	// VAL-MATCH-009: Completed-run presentation is deterministic
+	h, run := setupWithRun(t)
+
+	getBody := func() string {
+		req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("id", run.ID)
+		req = req.WithContext(withRouteContext(req.Context(), rctx))
+		rec := httptest.NewRecorder()
+		h.RunDetail(rec, req)
+		return rec.Body.String()
+	}
+
+	body1 := getBody()
+	body2 := getBody()
+	assert.Equal(t, body1, body2, "run detail should be identical on reload")
+}
+
+func TestRunDetailRecordsReconcileToOutcomes(t *testing.T) {
+	// VAL-MATCH-011: Accepted records reconcile to visible outcomes
+	h, run := setupWithRun(t)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	_ = rec.Body.String() // We use outcome directly
+
+	outcome := run.Snapshot.Outcome
+
+	// Total accepted = total records
+	totalAccepted := outcome.ExternalAccepted + outcome.InternalAccepted
+	totalMatched := outcome.ExternalMatched + outcome.InternalMatched
+	totalBreaks := len(outcome.BreakSeeds)
+
+	// All accepted records must be accounted for
+	assert.Equal(t, totalAccepted, totalMatched+totalBreaks,
+		"accepted records must equal matched + break records")
+}
+
+func TestRunDetailOverlapCasesFollowRulePriority(t *testing.T) {
+	// VAL-MATCH-012: Overlap cases follow rule priority
+	// Test with a record that could be matched by multiple rules.
+	// Setup: exact-ref match should take priority over date-window.
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "5000",
+		ToleranceBPS:    50,
+		DefaultCurrency: "IDR",
+	}
+
+	// External has ref INV-001; internal has same ref but different date.
+	// Exact ref should take priority (higher priority than date window).
+	bankRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 10), SourceRole: recon.SourceInternal},
+	}
+
+	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "bank.csv", "ledger.csv", cfg)
+	require.NoError(t, err)
+
+	// The only match should be by exact reference (not date window).
+	outcome := run.Snapshot.Outcome
+	require.Equal(t, 1, len(outcome.Matches))
+	assert.Equal(t, recon.MatchExactRef, outcome.Matches[0].Rule,
+		"exact reference should take priority over date window")
+}
+
+func TestRunDetailCleanRunZeroBreaks(t *testing.T) {
+	// VAL-MATCH-013: Fully matched run shows clean zero-break state
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Perfect match: all records match exactly.
+	bankRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+		{Reference: "INV-002", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+		{Reference: "INV-002", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceInternal},
+	}
+
+	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "bank.csv", "ledger.csv", cfg)
+	require.NoError(t, err)
+
+	// Verify outcome: all matched, zero breaks.
+	outcome := run.Snapshot.Outcome
+	assert.Equal(t, 2, len(outcome.Matches))
+	assert.Equal(t, 0, len(outcome.BreakSeeds))
+	assert.Equal(t, 2, outcome.ExternalMatched)
+	assert.Equal(t, 2, outcome.InternalMatched)
+	assert.Equal(t, float64(1.0), outcome.MatchRate())
+
+	// Now test the handler shows zero-break state.
+	intakeSvc := app.NewIntakeService("IDR")
+	h, err := NewHandler(intakeSvc, runSvc)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	body := rec.Body.String()
+	// Should show zero-break success message, not residual records
+	assert.Contains(t, body, "All records fully matched")
+	assert.NotContains(t, body, "orphan external")
+	assert.NotContains(t, body, "orphan internal")
 }

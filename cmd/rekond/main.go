@@ -14,6 +14,7 @@ import (
 
 	"github.com/fakhriaunur/rekon/internal/api"
 	"github.com/fakhriaunur/rekon/internal/app"
+	"github.com/fakhriaunur/rekon/internal/repo"
 )
 
 func main() {
@@ -25,10 +26,12 @@ func main() {
 	// ── Services ──────────────────────────────────────────────
 
 	intakeSvc := app.NewIntakeService("IDR")
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
 
-	intakeHandler, err := api.NewIntakeHandler(intakeSvc)
+	handler, err := api.NewHandler(intakeSvc, runSvc)
 	if err != nil {
-		log.Fatalf("cannot create intake handler: %v", err)
+		log.Fatalf("cannot create handler: %v", err)
 	}
 
 	// ── Router ────────────────────────────────────────────────
@@ -60,7 +63,9 @@ func main() {
 	})
 
 	// Intake flow routes.
-	intakeHandler.RegisterIntakeRoutes(r)
+	handler.RegisterIntakeRoutes(r)
+	// Run detail routes.
+	handler.RegisterRunRoutes(r)
 
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("rekon starting on %s (Go %s)", addr, runtime.Version())
