@@ -19,6 +19,13 @@ import (
 	"github.com/fakhriaunur/rekon/internal/recon"
 )
 
+// OOB IDs for break detail page header metadata refresh.
+const (
+	oobOwnerID      = "owner-display"
+	oobStatusID     = "status-display"
+	oobUpdatedAtID  = "updated-at-display"
+)
+
 //go:embed templates/*.html
 var templateFS embed.FS
 
@@ -533,10 +540,23 @@ func (h *Handler) BreakDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 // BreakAssign posts an owner assignment (or reassignment).
+// Scoped by run ID: validates the break case belongs to the run in the URL.
 func (h *Handler) BreakAssign(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
 	breakID := chi.URLParam(r, "breakId")
 	if breakID == "" {
 		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	// Verify the case exists and belongs to the run in the URL.
+	bc, err := h.investigate.GetCase(breakID)
+	if err != nil {
+		http.Error(w, "break case not found", http.StatusNotFound)
+		return
+	}
+	if runID != "" && bc.RunID != runID {
+		http.Error(w, "break case does not belong to this run", http.StatusBadRequest)
 		return
 	}
 
@@ -566,8 +586,12 @@ func (h *Handler) BreakAssign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Return updated owner partial.
+	// OOB: refresh header owner and updated-at metadata.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true"><strong>%s</strong></div>`, oobOwnerID, updated.Owner)
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true">%s</div>`, oobUpdatedAtID, updated.UpdatedAt.Format("2006-01-02 15:04 MST"))
+
+	// Return updated owner partial.
 	_ = h.tmpl.ExecuteTemplate(w, "_break_owner.html", map[string]interface{}{
 		"Case":  updated,
 		"Owner": updated.Owner,
@@ -575,10 +599,25 @@ func (h *Handler) BreakAssign(w http.ResponseWriter, r *http.Request) {
 }
 
 // BreakStatus posts a status transition.
+// Scoped by run ID: validates the break case belongs to the run in the URL.
+// On failure, returns the status controls with error message so the form
+// remains mounted and retryable without a full reload.
 func (h *Handler) BreakStatus(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
 	breakID := chi.URLParam(r, "breakId")
 	if breakID == "" {
 		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	// Verify the case exists and belongs to the run in the URL.
+	bc, err := h.investigate.GetCase(breakID)
+	if err != nil {
+		http.Error(w, "break case not found", http.StatusNotFound)
+		return
+	}
+	if runID != "" && bc.RunID != runID {
+		http.Error(w, "break case does not belong to this run", http.StatusBadRequest)
 		return
 	}
 
@@ -590,37 +629,75 @@ func (h *Handler) BreakStatus(w http.ResponseWriter, r *http.Request) {
 	statusStr := r.FormValue("status")
 	if statusStr == "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
-			"Error":    "Status is required",
-			"Preserve": "status",
+		_ = h.tmpl.ExecuteTemplate(w, "_break_status_controls.html", map[string]interface{}{
+			"Case":        bc,
+			"Transitions": app.StatusTransitions(bc.Status),
+			"Error":       "Status is required",
 		})
 		return
 	}
 
 	updated, err := h.investigate.ChangeStatus(breakID, statusStr)
 	if err != nil {
+		// Return the controls with error banner so retry path stays mounted.
+		transitions := app.StatusTransitions(bc.Status)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
-			"Error":    fmt.Sprintf("Status change failed: %v", err),
-			"Preserve": "status",
+		_ = h.tmpl.ExecuteTemplate(w, "_break_status_controls.html", map[string]interface{}{
+			"Case":        bc,
+			"Transitions": transitions,
+			"Error":       fmt.Sprintf("Status change failed: %v", err),
 		})
 		return
 	}
 
+	// OOB: refresh header status and updated-at metadata.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true"><span class="badge badge-%s">%s</span></div>`,
+		oobStatusID, statusBadgeClass(updated.Status.String()), updated.Status.String())
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true">%s</div>`, oobUpdatedAtID, updated.UpdatedAt.Format("2006-01-02 15:04 MST"))
+
 	// Return updated status and transitions partial.
 	transitions := app.StatusTransitions(updated.Status)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = h.tmpl.ExecuteTemplate(w, "_break_status_controls.html", map[string]interface{}{
 		"Case":        updated,
 		"Transitions": transitions,
 	})
 }
 
+// statusBadgeClass returns the CSS class for a status badge.
+func statusBadgeClass(status string) string {
+	switch status {
+	case "open":
+		return "open"
+	case "under review":
+		return "review"
+	case "resolved":
+		return "resolved"
+	case "closed":
+		return "closed"
+	default:
+		return "open"
+	}
+}
+
 // BreakComment posts a new comment to a break case.
+// Scoped by run ID: validates the break case belongs to the run in the URL.
 func (h *Handler) BreakComment(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "id")
 	breakID := chi.URLParam(r, "breakId")
 	if breakID == "" {
 		http.Error(w, "break ID required", http.StatusBadRequest)
+		return
+	}
+
+	// Verify the case exists and belongs to the run in the URL.
+	bc, err := h.investigate.GetCase(breakID)
+	if err != nil {
+		http.Error(w, "break case not found", http.StatusNotFound)
+		return
+	}
+	if runID != "" && bc.RunID != runID {
+		http.Error(w, "break case does not belong to this run", http.StatusBadRequest)
 		return
 	}
 
@@ -640,7 +717,7 @@ func (h *Handler) BreakComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err := h.investigate.AddComment(breakID, author, message)
+	_, err = h.investigate.AddComment(breakID, author, message)
 	if err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = h.tmpl.ExecuteTemplate(w, "_error_banner.html", map[string]interface{}{
@@ -650,9 +727,12 @@ func (h *Handler) BreakComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// OOB: refresh header updated-at metadata.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true">%s</div>`, oobUpdatedAtID, bc.UpdatedAt.Format("2006-01-02 15:04 MST"))
+
 	// Return updated comment list.
 	comments, _ := h.investigate.GetComments(breakID)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = h.tmpl.ExecuteTemplate(w, "_comment_list.html", map[string]interface{}{
 		"CaseID":   breakID,
 		"Comments": comments,

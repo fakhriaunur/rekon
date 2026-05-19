@@ -1,5 +1,11 @@
 {{/* Status controls fragment - shows current status and valid transitions */}}
 <div id="status-controls-fragment">
+  {{if .Error}}
+  <div class="error-banner" style="margin-bottom:0.75rem;">
+    <span>{{.Error}}</span>
+  </div>
+  {{end}}
+
   <p style="font-size:0.9rem;">
     <strong>Current Status:</strong>
     {{if eq .Case.Status.String "open"}}

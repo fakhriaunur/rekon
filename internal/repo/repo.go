@@ -125,7 +125,8 @@ func (s *BreakStore) GetCaseBySeed(runID, seedID string) (*investigation.Case, b
 	return &cp, true
 }
 
-// ListCasesByRun returns all break cases for a run, ordered by created_at ascending (oldest first).
+// ListCasesByRun returns all break cases for a run, ordered by created_at ascending
+// (oldest first), with case ID as tiebreaker for deterministic ordering.
 func (s *BreakStore) ListCasesByRun(runID string) ([]investigation.Case, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -135,14 +136,18 @@ func (s *BreakStore) ListCasesByRun(runID string) ([]investigation.Case, error) 
 			result = append(result, *c)
 		}
 	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	sort.SliceStable(result, func(i, j int) bool {
+		if !result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].CreatedAt.Before(result[j].CreatedAt)
+		}
+		return result[i].ID < result[j].ID
 	})
 	return result, nil
 }
 
 // ListUnresolvedCasesByRun returns only unresolved cases for a run (open or under_review),
-// ordered by created_at ascending (oldest first).
+// ordered by created_at ascending (oldest first), with case ID as tiebreaker for
+// deterministic ordering.
 func (s *BreakStore) ListUnresolvedCasesByRun(runID string) ([]investigation.Case, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -152,8 +157,11 @@ func (s *BreakStore) ListUnresolvedCasesByRun(runID string) ([]investigation.Cas
 			result = append(result, *c)
 		}
 	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	sort.SliceStable(result, func(i, j int) bool {
+		if !result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].CreatedAt.Before(result[j].CreatedAt)
+		}
+		return result[i].ID < result[j].ID
 	})
 	return result, nil
 }
