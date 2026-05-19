@@ -1,0 +1,103 @@
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw recordCount: 1
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw runID: "00000000"
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw hasExactRefs: true
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw currency: "IDR"
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw ref: "INV-0000"
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw amt: 10000
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw month: 1
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw day: 1
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw hasOffset: true
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw offset: 1
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw exactRefEnabled: true
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw dateWindowDays: 0
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw tolAmt: 0
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw tolBPS: 0
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] [rapid] draw defCur: "IDR"
+# 2026/05/20 00:19:47.399067 [TestRapidOneRecordOneOutcome] ExternalMatched count 1 doesn't match reconstructed 0
+# 
+v0.4.8#15378341602911667503
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
