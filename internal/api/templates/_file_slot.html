@@ -4,7 +4,7 @@
 {{if eq $role "bank"}}{{$label = "Bank Statement CSV"}}{{else}}{{$label = "Internal Ledger CSV"}}{{end}}
 {{$validation := .Validation}}
 
-<div class="file-slot">
+<div class="file-slot" id="{{.SlotID}}">
   <div class="slot-header">
     <h3>{{$label}}</h3>
     <span class="slot-role-badge">{{if eq $role "bank"}}External{{else}}Internal{{end}}</span>
@@ -81,3 +81,6 @@
     </div>
   {{end}}
 </div>
+
+{{/* OOB swap to refresh run-creation state after file upload/replace */}}
+{{template "_run_creation_oob.html" dict "SessionID" .SessionID "CanCreateRun" .CanCreateRun "Busy" .Busy "BothPresent" .BothPresent "RunError" .RunError}}

@@ -1,0 +1,7 @@
+reference,amount,date,description
+INV-001,100000.00,2026-05-01,Exact ref match
+INV-004,250000.00,2026-05-04,Orphan internal
+L001,150000.00,2026-05-03,Date window match
+Tx99,100500.00,2026-05-10,Tolerance match
+O001,250000.00,2026-05-03,Overlap - could match date-window too
+AMT-001,102000.00,2026-05-01,Amount mismatch ledger side

@@ -133,6 +133,9 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, role inge
 
 	roleStr := fileRoleToString(role)
 
+	// Get session to compute run creation state for OOB swap.
+	session := h.intakeSvc.GetSession(sessionID)
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		// No file selected or unreadable.
@@ -143,10 +146,14 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, role inge
 			Error:    "No file selected or file could not be read",
 		}
 		data := map[string]interface{}{
-			"SessionID":  sessionID,
-			"Validation": validation,
-			"SlotID":     slotID,
-			"Role":       roleStr,
+			"SessionID":    sessionID,
+			"Validation":   validation,
+			"SlotID":       slotID,
+			"Role":         roleStr,
+			"CanCreateRun": session != nil && session.CanCreateRun(),
+			"Busy":         session != nil && session.Busy,
+			"BothPresent":  session != nil && session.BothFilesPresent(),
+			"RunError":     "",
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = h.tmpl.ExecuteTemplate(w, "_file_slot.html", data)
@@ -157,11 +164,18 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, role inge
 	// Validate the CSV.
 	validation := h.intakeSvc.ValidateFile(sessionID, header.Filename, role, io.Reader(file))
 
+	// Re-fetch session after validation to get updated state.
+	session = h.intakeSvc.GetSession(sessionID)
+
 	data := map[string]interface{}{
-		"SessionID":  sessionID,
-		"Validation": validation,
-		"SlotID":     slotID,
-		"Role":       roleStr,
+		"SessionID":    sessionID,
+		"Validation":   validation,
+		"SlotID":       slotID,
+		"Role":         roleStr,
+		"CanCreateRun": session != nil && session.CanCreateRun(),
+		"Busy":         session != nil && session.Busy,
+		"BothPresent":  session != nil && session.BothFilesPresent(),
+		"RunError":     "",
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = h.tmpl.ExecuteTemplate(w, "_file_slot.html", data)

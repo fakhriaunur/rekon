@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"html/template"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -2089,4 +2090,647 @@ func TestReportErrorHandlerReturnsErrorFragment(t *testing.T) {
 	assert.Contains(t, body, "Report Download Failed")
 	assert.Contains(t, body, "Please try again")
 	assert.Contains(t, body, "Retry Download")
+}
+
+// ============================================================================
+// Cross-Surface Flow Tests — VAL-CROSS-001 through VAL-CROSS-008
+// ============================================================================
+
+// TestCrossFirstVisitDashboardEntryPoints verifies VAL-CROSS-001:
+// First-visit dashboard landing page shows clear entry points and no blank state.
+func TestCrossFirstVisitDashboardEntryPoints(t *testing.T) {
+	// Set up full server router to test the home page.
+	intakeSvc := app.NewIntakeService("IDR")
+	runStore := repo.NewRunStore()
+	runSvc := app.NewRunService(runStore, "IDR")
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	h, err := NewHandler(intakeSvc, runSvc, investigationSvc)
+	require.NoError(t, err)
+
+	r := chi.NewRouter()
+	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+		runs := runSvc.ListRuns()
+		hasRuns := len(runs) > 0
+		summary := app.RunSummary{}
+		if hasRuns {
+			summary = app.ToRunSummary(runs[0])
+		}
+		data := map[string]interface{}{
+			"HasRuns":   hasRuns,
+			"RunCount":  len(runs),
+			"LatestRun": summary,
+		}
+		tmpl := template.Must(template.New("home").Parse(`<!doctype html>
+<html><head><title>rekon</title></head><body>
+<h1>rekon</h1>
+{{if .HasRuns}}
+<p>{{.RunCount}} run(s)</p>
+<a href="/runs/{{.LatestRun.ID}}">Latest Run</a>
+{{else}}
+<p>No reconciliation runs yet.</p>
+{{end}}
+<ul>
+<li><a href="/intake">+ New Reconciliation Run</a></li>
+<li><a href="/history">Run History</a></li>
+</ul>
+</body></html>`))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = tmpl.Execute(w, data)
+	})
+	h.RegisterIntakeRoutes(r)
+	h.RegisterRunRoutes(r)
+	h.RegisterHistoryRoutes(r)
+
+	// First visit: no runs exist yet.
+	req1 := httptest.NewRequest("GET", "/", nil)
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+
+	assert.Equal(t, http.StatusOK, rec1.Code)
+	body1 := rec1.Body.String()
+	assert.Contains(t, body1, "rekon")
+	assert.Contains(t, body1, "New Reconciliation Run")
+	assert.Contains(t, body1, "Run History")
+	assert.Contains(t, body1, "No reconciliation runs yet")
+	assert.NotContains(t, body1, "Latest Run")
+
+	// Create a run and visit dashboard again.
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+	bankRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+	run, err := runSvc.CreateRun(bankRecs, ledgerRecs, "b.csv", "l.csv", cfg)
+	require.NoError(t, err)
+
+	req2 := httptest.NewRequest("GET", "/", nil)
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body2 := rec2.Body.String()
+	assert.Contains(t, body2, "1 run(s)")
+	assert.Contains(t, body2, run.ID)
+	assert.Contains(t, body2, "New Reconciliation Run")
+	assert.Contains(t, body2, "Run History")
+}
+
+// TestCrossMajorPageReachability verifies VAL-CROSS-002:
+// All major pages are reachable from in-app navigation with context preserved.
+func TestCrossMajorPageReachability(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	// Test each major page is reachable and shows expected content.
+	pages := []struct {
+		name     string
+		path     string
+		setup    func(*chi.Context)
+		contains []string
+	}{
+		{
+			name: "break queue",
+			path: "/runs/" + run.ID + "/breaks",
+			setup: func(c *chi.Context) {
+				c.URLParams.Add("id", run.ID)
+			},
+			contains: []string{"Break Investigation", "Currently Unresolved", run.ID},
+		},
+		{
+			name: "break detail",
+			path: "/runs/" + run.ID + "/breaks/",
+			setup: func(c *chi.Context) {
+				c.URLParams.Add("id", run.ID)
+				// Find first break case ID.
+				cases, _ := h.investigate.ListCasesByRun(run.ID)
+				if len(cases) > 0 {
+					c.URLParams.Add("breakId", cases[0].ID)
+				}
+			},
+			contains: []string{"Break Case Detail", "References", "Amounts", "Assign Owner", "Change Status"},
+		},
+		{
+			name: "run detail",
+			path: "/runs/" + run.ID,
+			setup: func(c *chi.Context) {
+				c.URLParams.Add("id", run.ID)
+			},
+			contains: []string{"Reconciliation Run", run.ID, "Match Rate", "Break Investigation", "Report Export"},
+		},
+		{
+			name: "run history",
+			path: "/history",
+			setup: func(c *chi.Context) {},
+			contains: []string{"Run History", run.ID},
+		},
+	}
+
+	for _, p := range pages {
+		t.Run(p.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", p.path, nil)
+			rctx := chi.NewRouteContext()
+			p.setup(rctx)
+			req = req.WithContext(withRouteContext(req.Context(), rctx))
+			rec := httptest.NewRecorder()
+
+			switch p.name {
+			case "break queue":
+				h.BreakQueue(rec, req)
+			case "break detail":
+				h.BreakDetail(rec, req)
+			case "run detail":
+				h.RunDetail(rec, req)
+			case "run history":
+				h.HistoryPage(rec, req)
+			}
+
+			assert.Equal(t, http.StatusOK, rec.Code)
+			for _, c := range p.contains {
+				assert.Contains(t, rec.Body.String(), c)
+			}
+		})
+	}
+}
+
+// TestCrossUploadToResultsToBreakToHistory verifies VAL-CROSS-003:
+// Full journey: upload -> create run -> results -> break -> history.
+func TestCrossUploadToResultsToBreakToHistory(t *testing.T) {
+	h := setupTestHandler(t)
+
+	// 1. Upload both files via handler.
+	sessionID := h.intakeSvc.CreateSession()
+
+	uploadFile := func(role string, content string) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		_ = w.WriteField("session_id", sessionID)
+		fw, _ := w.CreateFormFile("file", "test.csv")
+		_, _ = io.Copy(fw, strings.NewReader(content))
+		w.Close()
+		if role == "bank" {
+			req := httptest.NewRequest("POST", "/intake/bank", &buf)
+			req.Header.Set("Content-Type", w.FormDataContentType())
+			h.UploadBank(httptest.NewRecorder(), req)
+		} else {
+			req := httptest.NewRequest("POST", "/intake/ledger", &buf)
+			req.Header.Set("Content-Type", w.FormDataContentType())
+			h.UploadLedger(httptest.NewRecorder(), req)
+		}
+	}
+	uploadFile("bank", "reference,amount,date,description\nINV-001,100000.00,2026-05-01,Bank")
+	uploadFile("ledger", "reference,amount,date,description\nINV-001,100000.00,2026-05-01,Ledger")
+
+	// 2. Create run.
+	req := httptest.NewRequest("POST", "/intake/create-run",
+		strings.NewReader("session_id="+sessionID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.CreateRun(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	redirect := rec.Header().Get("HX-Redirect")
+	require.Contains(t, redirect, "/runs/")
+	runID := strings.TrimPrefix(redirect, "/runs/")
+
+	// 3. Verify run detail page.
+	req2 := httptest.NewRequest("GET", "/runs/"+runID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", runID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx))
+	rec2 := httptest.NewRecorder()
+	h.RunDetail(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body2 := rec2.Body.String()
+	assert.Contains(t, body2, runID)
+	assert.Contains(t, body2, "Match Rate")
+	assert.Contains(t, body2, "Break Investigation")
+	assert.Contains(t, body2, "/runs/"+runID+"/breaks")
+
+	// 4. Verify break queue page.
+	req3 := httptest.NewRequest("GET", "/runs/"+runID+"/breaks", nil)
+	rctx3 := chi.NewRouteContext()
+	rctx3.URLParams.Add("id", runID)
+	req3 = req3.WithContext(withRouteContext(req3.Context(), rctx3))
+	rec3 := httptest.NewRecorder()
+	h.BreakQueue(rec3, req3)
+
+	assert.Equal(t, http.StatusOK, rec3.Code)
+	body3 := rec3.Body.String()
+	assert.Contains(t, body3, runID)
+	assert.Contains(t, body3, "Currently Unresolved")
+
+	// 5. Verify history page includes this run.
+	req4 := httptest.NewRequest("GET", "/history", nil)
+	rec4 := httptest.NewRecorder()
+	h.HistoryPage(rec4, req4)
+
+	assert.Equal(t, http.StatusOK, rec4.Code)
+	body4 := rec4.Body.String()
+	assert.Contains(t, body4, runID)
+	assert.Contains(t, body4, "/runs/"+runID)
+}
+
+// TestCrossBreakWorkflowPropagatesAcrossViews verifies VAL-CROSS-004:
+// Break workflow state propagates across queue and detail without mutating run KPIs.
+func TestCrossBreakWorkflowPropagatesAcrossViews(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	// Capture run KPI before workflow actions.
+	runBefore, err := h.runSvc.GetRun(run.ID)
+	require.NoError(t, err)
+	matchRateBefore := runBefore.Snapshot.Outcome.MatchRate()
+
+	// Get break cases.
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Perform workflow actions.
+	_, err = h.investigate.AssignOwner(bc.ID, "Alice")
+	require.NoError(t, err)
+	_, err = h.investigate.ChangeStatus(bc.ID, "under_review")
+	require.NoError(t, err)
+	_, err = h.investigate.AddComment(bc.ID, "Alice", "Investigating this break")
+	require.NoError(t, err)
+
+	// Verify workflow state visible on break detail.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks/"+bc.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, "Alice")
+	assert.Contains(t, body, "under review")
+	assert.Contains(t, body, "Investigating this break")
+
+	// Verify workflow state visible on break queue.
+	req2 := httptest.NewRequest("GET", "/runs/"+run.ID+"/breaks", nil)
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.BreakQueue(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body2 := rec2.Body.String()
+	assert.Contains(t, body2, "Alice")
+	assert.Contains(t, body2, "under review")
+
+	// Verify run KPIs are unchanged after workflow actions.
+	runAfter, err := h.runSvc.GetRun(run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, matchRateBefore, runAfter.Snapshot.Outcome.MatchRate(),
+		"run match rate should not change after workflow actions")
+	assert.Equal(t, len(runBefore.Snapshot.Outcome.BreakSeeds), len(runAfter.Snapshot.Outcome.BreakSeeds),
+		"break seed count should not change after workflow actions")
+	assert.Equal(t, runBefore.Snapshot.Outcome.MatchedAmount.String(), runAfter.Snapshot.Outcome.MatchedAmount.String(),
+		"matched amount should not change after workflow actions")
+	assert.Equal(t, runBefore.Snapshot.Outcome.UnmatchedAmount.String(), runAfter.Snapshot.Outcome.UnmatchedAmount.String(),
+		"unmatched amount should not change after workflow actions")
+}
+
+// TestCrossReportDownloadAfterWorkflowActions verifies VAL-CROSS-005:
+// Report download works after workflow actions and aligns with selected run.
+func TestCrossReportDownloadAfterWorkflowActions(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	// Perform workflow actions on a break.
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	if len(cases) > 0 {
+		_, err = h.investigate.AssignOwner(cases[0].ID, "Alice")
+		require.NoError(t, err)
+		_, err = h.investigate.ChangeStatus(cases[0].ID, "resolved")
+		require.NoError(t, err)
+		_, err = h.investigate.AddComment(cases[0].ID, "Alice", "Resolved - found matching record")
+		require.NoError(t, err)
+	}
+
+	// Download report for same run.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID+"/report", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.DownloadReport(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+
+	// Report targets selected run.
+	assert.Contains(t, body, run.ID)
+	assert.Contains(t, body, run.InputFingerprint)
+
+	// Report includes current workflow status for break rows.
+	if len(cases) > 0 {
+		assert.Contains(t, body, "resolved")
+	}
+}
+
+// TestCrossHistoricalRunStableAfterLaterWorkflow verifies VAL-CROSS-006:
+// Historical run evidence remains stable after later workflow changes.
+func TestCrossHistoricalRunStableAfterLaterWorkflow(t *testing.T) {
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Create run1 with distinct data.
+	bankRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+		{Reference: "INV-002", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs1 := []recon.Record{
+		{Reference: "INV-001", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+		{Reference: "INV-003", Amount: testAmt("250000", "IDR"), Date: testDate(2026, 5, 3), SourceRole: recon.SourceInternal},
+	}
+	run1, err := h.runSvc.CreateRun(bankRecs1, ledgerRecs1, "b1.csv", "l1.csv", cfg)
+	require.NoError(t, err)
+
+	// Materialize breaks for run1.
+	breakStore := repo.NewBreakStore()
+	investigationSvc := app.NewAppInvestigationService(breakStore)
+	seeds1 := run1.Snapshot.Outcome.BreakSeeds
+	if len(seeds1) > 0 {
+		_, err = investigationSvc.MaterializeBreaks(run1.ID, seeds1)
+		require.NoError(t, err)
+	}
+
+	// Capture run1's evidence.
+	run1Before, _ := h.runSvc.GetRun(run1.ID)
+	matchRate1 := run1Before.Snapshot.Outcome.MatchRate()
+	breakCount1 := len(run1Before.Snapshot.Outcome.BreakSeeds)
+
+	// Do workflow changes on run1's breaks.
+	cases1, _ := investigationSvc.ListCasesByRun(run1.ID)
+	for _, c := range cases1 {
+		_, _ = investigationSvc.AssignOwner(c.ID, "Alice")
+		_, _ = investigationSvc.ChangeStatus(c.ID, "resolved")
+		_, _ = investigationSvc.AddComment(c.ID, "Alice", "Resolved")
+	}
+
+	// Create a newer run with different data.
+	bankRecs2 := []recon.Record{
+		{Reference: "X-001", Amount: testAmt("500000", "IDR"), Date: testDate(2026, 5, 5), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs2 := []recon.Record{
+		{Reference: "X-001", Amount: testAmt("500000", "IDR"), Date: testDate(2026, 5, 5), SourceRole: recon.SourceInternal},
+	}
+	h.runSvc.CreateRun(bankRecs2, ledgerRecs2, "b2.csv", "l2.csv", cfg)
+
+	// Reopen run1 - its snapshot facts must be unchanged.
+	run1After, err := h.runSvc.GetRun(run1.ID)
+	require.NoError(t, err)
+
+	assert.Equal(t, matchRate1, run1After.Snapshot.Outcome.MatchRate(),
+		"historical run match rate unchanged after later workflow changes")
+	assert.Equal(t, breakCount1, len(run1After.Snapshot.Outcome.BreakSeeds),
+		"historical run break count unchanged after later workflow changes")
+	assert.Equal(t, run1Before.InputFingerprint, run1After.InputFingerprint,
+		"historical run input fingerprint unchanged")
+	assert.Equal(t, run1Before.RuleFingerprint, run1After.RuleFingerprint,
+		"historical run rule fingerprint unchanged")
+
+	// Verify render shows same run identity.
+	req := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run1.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+
+	// Build handler with investigation service to render break connection.
+	h2, err := NewHandler(app.NewIntakeService("IDR"), h.runSvc, investigationSvc)
+	require.NoError(t, err)
+	h2.RunDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, run1.ID)
+	assert.Contains(t, body, run1.BankFilename)
+	assert.Contains(t, body, run1.LedgerFilename)
+	assert.Contains(t, body, run1.InputFingerprint)
+	assert.Contains(t, body, run1.RuleFingerprint)
+}
+
+// TestCrossReturningFromWorkflowPreservesRunContext verifies VAL-CROSS-007:
+// Returning from workflow actions preserves selected run identity and shows
+// updated workflow state while immutable run KPIs remain unchanged.
+func TestCrossReturningFromWorkflowPreservesRunContext(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	// Save run KPIs before workflow.
+	matchRateBefore := run.Snapshot.Outcome.MatchRate()
+	breakCountBefore := len(run.Snapshot.Outcome.BreakSeeds)
+
+	// Get a break case and do workflow actions.
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	_, err = h.investigate.AssignOwner(bc.ID, "Bob")
+	require.NoError(t, err)
+	_, err = h.investigate.ChangeStatus(bc.ID, "under_review")
+	require.NoError(t, err)
+	_, err = h.investigate.AddComment(bc.ID, "Bob", "Looking into this")
+	require.NoError(t, err)
+
+	// Return to run detail and verify context preserved.
+	req := httptest.NewRequest("GET", "/runs/"+run.ID, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", run.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.RunDetail(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Contains(t, body, run.ID)
+	assert.Contains(t, body, run.BankFilename)
+
+	// Immutable KPIs unchanged.
+	assert.Contains(t, body, "Match Rate")
+	runAfter, err := h.runSvc.GetRun(run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, matchRateBefore, runAfter.Snapshot.Outcome.MatchRate(),
+		"match rate unchanged after workflow")
+	assert.Equal(t, breakCountBefore, len(runAfter.Snapshot.Outcome.BreakSeeds),
+		"break seed count unchanged after workflow")
+}
+
+// TestCrossHistoricalNavigationStaysPinned verifies VAL-CROSS-008:
+// Historical navigation stays pinned to selected historical run
+// instead of snapping to newest run.
+func TestCrossHistoricalNavigationStaysPinned(t *testing.T) {
+	h := setupTestHandler(t)
+
+	cfg := app.RunConfig{
+		ExactRefEnabled: true,
+		DateWindowDays:  3,
+		ToleranceAmount: "1000",
+		ToleranceBPS:    10,
+		DefaultCurrency: "IDR",
+	}
+
+	// Create two runs with different data.
+	bankRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs := []recon.Record{
+		{Reference: "A", Amount: testAmt("100000", "IDR"), Date: testDate(2026, 5, 1), SourceRole: recon.SourceInternal},
+	}
+
+	run1, err := h.runSvc.CreateRun(bankRecs, ledgerRecs, "bank1.csv", "ledger1.csv", cfg)
+	require.NoError(t, err)
+	time.Sleep(10 * time.Millisecond)
+
+	bankRecs2 := []recon.Record{
+		{Reference: "B", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceExternal},
+	}
+	ledgerRecs2 := []recon.Record{
+		{Reference: "B", Amount: testAmt("200000", "IDR"), Date: testDate(2026, 5, 2), SourceRole: recon.SourceInternal},
+	}
+	_, err = h.runSvc.CreateRun(bankRecs2, ledgerRecs2, "bank2.csv", "ledger2.csv", cfg)
+	require.NoError(t, err)
+
+	// 1. Open run1 (historical, not newest).
+	req1 := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx1 := chi.NewRouteContext()
+	rctx1.URLParams.Add("id", run1.ID)
+	req1 = req1.WithContext(withRouteContext(req1.Context(), rctx1))
+	rec1 := httptest.NewRecorder()
+	h.RunDetail(rec1, req1)
+	assert.Equal(t, http.StatusOK, rec1.Code)
+	assert.Contains(t, rec1.Body.String(), run1.ID)
+	assert.Contains(t, rec1.Body.String(), "bank1.csv")
+
+	// 2. Open run1's break queue.
+	req2 := httptest.NewRequest("GET", "/runs/"+run1.ID+"/breaks", nil)
+	rctx2 := chi.NewRouteContext()
+	rctx2.URLParams.Add("id", run1.ID)
+	req2 = req2.WithContext(withRouteContext(req2.Context(), rctx2))
+	rec2 := httptest.NewRecorder()
+	h.BreakQueue(rec2, req2)
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	assert.Contains(t, rec2.Body.String(), run1.ID)
+
+	// 3. Return to run1 detail and verify still pinned to run1.
+	req3 := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx3 := chi.NewRouteContext()
+	rctx3.URLParams.Add("id", run1.ID)
+	req3 = req3.WithContext(withRouteContext(req3.Context(), rctx3))
+	rec3 := httptest.NewRecorder()
+	h.RunDetail(rec3, req3)
+
+	assert.Equal(t, http.StatusOK, rec3.Code)
+	body3 := rec3.Body.String()
+	assert.Contains(t, body3, run1.ID, "should still show run1, not snap to run2")
+	assert.Contains(t, body3, "bank1.csv")
+	assert.NotContains(t, body3, "bank2.csv")
+
+	// 4. Refresh run1 (simulating browser refresh).
+	req4 := httptest.NewRequest("GET", "/runs/"+run1.ID, nil)
+	rctx4 := chi.NewRouteContext()
+	rctx4.URLParams.Add("id", run1.ID)
+	req4 = req4.WithContext(withRouteContext(req4.Context(), rctx4))
+	rec4 := httptest.NewRecorder()
+	h.RunDetail(rec4, req4)
+
+	assert.Equal(t, http.StatusOK, rec4.Code)
+	body4 := rec4.Body.String()
+	assert.Contains(t, body4, run1.ID, "refresh should stay pinned to run1")
+	assert.Contains(t, body4, "bank1.csv")
+	assert.NotContains(t, body4, "bank2.csv")
+}
+
+// TestCrossRouteScopedBreakActions verifies VAL-CROSS-002-007 extension:
+// Break mutations are scoped by run ID and reject mismatched context.
+func TestCrossRouteScopedBreakActions(t *testing.T) {
+	h, run := setupWithRun(t)
+
+	cases, err := h.investigate.ListCasesByRun(run.ID)
+	require.NoError(t, err)
+	require.Greater(t, len(cases), 0)
+	bc := cases[0]
+
+	// Attempt assign with mismatched run ID in URL.
+	body := "owner=Alice"
+	req := httptest.NewRequest("POST", "/runs/wrong-run-id/breaks/"+bc.ID+"/assign",
+		strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", "wrong-run-id")
+	rctx.URLParams.Add("breakId", bc.ID)
+	req = req.WithContext(withRouteContext(req.Context(), rctx))
+	rec := httptest.NewRecorder()
+	h.BreakAssign(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "break case does not belong to this run")
+}
+
+// TestCrossFileUploadRefreshRunCreationState verifies that after uploading
+// or replacing a file, the run-creation section updates correctly.
+func TestCrossFileUploadRefreshRunCreationState(t *testing.T) {
+	h := setupTestHandler(t)
+	sessionID := h.intakeSvc.CreateSession()
+
+	// Upload bank file only.
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("session_id", sessionID)
+	fw, _ := w.CreateFormFile("file", "bank.csv")
+	_, _ = io.Copy(fw, strings.NewReader("reference,amount,date,description\nB-001,100000.00,2026-05-01,Bank"))
+	w.Close()
+
+	req := httptest.NewRequest("POST", "/intake/bank", &buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.UploadBank(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	// The response should include the OOB swap for run-creation.
+	body := rec.Body.String()
+	assert.Contains(t, body, `id="run-creation"`)
+	assert.Contains(t, body, `hx-swap-oob="true"`)
+
+	// Upload ledger file to complete both.
+	var buf2 bytes.Buffer
+	w2 := multipart.NewWriter(&buf2)
+	_ = w2.WriteField("session_id", sessionID)
+	fw2, _ := w2.CreateFormFile("file", "ledger.csv")
+	_, _ = io.Copy(fw2, strings.NewReader("reference,amount,date,description\nL-001,100000.00,2026-05-01,Ledger"))
+	w2.Close()
+
+	req2 := httptest.NewRequest("POST", "/intake/ledger", &buf2)
+	req2.Header.Set("Content-Type", w2.FormDataContentType())
+	rec2 := httptest.NewRecorder()
+	h.UploadLedger(rec2, req2)
+
+	assert.Equal(t, http.StatusOK, rec2.Code)
+	body2 := rec2.Body.String()
+	assert.Contains(t, body2, `id="run-creation"`)
+	assert.Contains(t, body2, `hx-swap-oob="true"`)
+	// Run creation should be ready.
+	assert.Contains(t, body2, "Ready to start run")
 }

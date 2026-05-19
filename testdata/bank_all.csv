@@ -1,0 +1,7 @@
+reference,amount,date,description
+INV-001,100000.00,2026-05-01,Exact ref match
+INV-002,200000.00,2026-05-02,Orphan external
+B001,150000.00,2026-05-01,Date window match
+Tx01,100000.00,2026-05-01,Tolerance match
+O001,250000.00,2026-05-01,Overlap - exact ref should win
+AMT-001,100000.00,2026-05-01,Amount mismatch bank side
