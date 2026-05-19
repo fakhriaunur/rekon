@@ -2,6 +2,7 @@ package investigation
 
 import (
 	"testing"
+	"time"
 
 	"github.com/fakhriaunur/rekon/internal/money"
 	"github.com/fakhriaunur/rekon/internal/recon"
@@ -434,6 +435,46 @@ func TestAddCommentToNonexistentCase(t *testing.T) {
 	_, err := svc.AddComment("nonexistent", "Alice", "test")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestAddCommentUpdatesCaseUpdatedAt(t *testing.T) {
+	// Verifies that adding a comment updates the case's UpdatedAt timestamp,
+	// fixing the scrutiny regression where #updated-at-display stayed stale
+	// after comment actions.
+	store := newTestStore()
+	svc := NewService(store)
+
+	amt := money.NewAmountFromInt64(100000, "IDR")
+	seed := recon.BreakSeed{
+		Type: recon.BreakOrphanExternal,
+		ExternalRecord: &recon.Record{
+			Identity:  recon.RecordIdentity{RunID: "run-1", Sequence: 0},
+			Reference: "EXT-001",
+			Amount:    amt,
+		},
+		Reason: "test",
+	}
+	created, _ := svc.MaterializeBreaks("run-1", []recon.BreakSeed{seed})
+	require.Equal(t, 1, len(created))
+	caseID := created[0].ID
+
+	// Record the case's initial UpdatedAt.
+	initialCase, err := svc.GetCase(caseID)
+	require.NoError(t, err)
+	initialUpdatedAt := initialCase.UpdatedAt
+
+	// Brief sleep so timestamps differ.
+	time.Sleep(1 * time.Millisecond)
+
+	// Add a comment.
+	_, err = svc.AddComment(caseID, "Alice", "Investigating")
+	require.NoError(t, err)
+
+	// Verify case UpdatedAt moved forward.
+	updatedCase, err := svc.GetCase(caseID)
+	require.NoError(t, err)
+	assert.True(t, updatedCase.UpdatedAt.After(initialUpdatedAt),
+		"case UpdatedAt should advance after adding a comment")
 }
 
 func TestListUnresolvedCases(t *testing.T) {

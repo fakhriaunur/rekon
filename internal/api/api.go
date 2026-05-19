@@ -727,9 +727,16 @@ func (h *Handler) BreakComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// OOB: refresh header updated-at metadata.
+	// Re-fetch case to get fresh updated-at timestamp after comment.
+	updatedCase, err := h.investigate.GetCase(breakID)
+	if err != nil {
+		// Non-fatal: fall back to pre-comment timestamp.
+		updatedCase = bc
+	}
+
+	// OOB: refresh header updated-at metadata with the updated timestamp.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true">%s</div>`, oobUpdatedAtID, bc.UpdatedAt.Format("2006-01-02 15:04 MST"))
+	fmt.Fprintf(w, `<div id="%s" hx-swap-oob="true">%s</div>`, oobUpdatedAtID, updatedCase.UpdatedAt.Format("2006-01-02 15:04 MST"))
 
 	// Return updated comment list.
 	comments, _ := h.investigate.GetComments(breakID)

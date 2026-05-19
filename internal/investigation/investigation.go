@@ -253,10 +253,12 @@ func (s *Service) ChangeStatus(caseID string, newStatus Status) (*Case, error) {
 	return c, nil
 }
 
-// AddComment adds a timestamped comment to a break case.
+// AddComment adds a timestamped comment to a break case and updates
+// the case's updated-at timestamp to reflect the new activity.
 func (s *Service) AddComment(caseID, author, message string) (*Comment, error) {
 	// Verify case exists.
-	if _, ok := s.store.GetCase(caseID); !ok {
+	c, ok := s.store.GetCase(caseID)
+	if !ok {
 		return nil, fmt.Errorf("case %s not found", caseID)
 	}
 
@@ -270,6 +272,13 @@ func (s *Service) AddComment(caseID, author, message string) (*Comment, error) {
 	if err := s.store.AddComment(comment); err != nil {
 		return nil, fmt.Errorf("add comment: %w", err)
 	}
+
+	// Update case updated-at to reflect new comment activity.
+	c.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpdateCase(*c); err != nil {
+		return nil, fmt.Errorf("update case timestamp: %w", err)
+	}
+
 	return &comment, nil
 }
 
