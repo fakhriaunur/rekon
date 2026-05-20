@@ -1,0 +1,23 @@
+# Binaries
+rekond.exe
+*.exe
+*.test
+
+# Node / Playwright (agent-browser tooling, not part of the Go project)
+node_modules/
+package.json
+package-lock.json
+
+# Stale artifacts
+-w
+
+# Rapid property test failure logs
+testdata/rapid/**/*.fail
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+Thumbs.db
+.DS_Store
